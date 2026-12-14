@@ -1,0 +1,7 @@
+{
+  "name": "strand_engine",
+  "build": {
+    "libArchive": false,
+    "srcFilter": ["+<strand_engine_usermod.cpp>", "+<strand_softfloat.cpp>", "+<engine/strand_engine.cpp>"]
+  }
+}

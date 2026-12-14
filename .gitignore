@@ -1,0 +1,7 @@
+# the upstream checkout build.sh makes, and what it builds
+wled/
+out/
+engine/test/build/
+# controller backups hold Wi-Fi details
+backup-*/
+.DS_Store
