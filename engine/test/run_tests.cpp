@@ -7,9 +7,11 @@
 //               option of every select): no NaN/inf, no negative light, nothing absurd, no crash
 //   config      the setter API, driven the way a usermod walks the look's JSON
 //   background  the background layer: old base looks bit for bit, room 0 touches nothing, no jumps
+//   photo       your own pictures (Picture's pattern photo) from the test's files: missing, not whole,
+//               the wrong size or unreadable plays dark (and is tried again), files are always closed
 //   ram         sizeof(Engine), the heap each effect allocates at 157 and 300 lights, and what whole
 //               stacks cost at 157 lights with the controller's (32-bit) object sizes
-// Usage: run_tests [golden.txt] [-v]
+// Usage: run_tests [golden.txt] [-v] [-case NAME] [-only PREFIX,PREFIX...]
 #define STRAND_SPEC_TABLES
 #define STRAND_SPEC_NAMES
 #include "../strand_engine.h"
@@ -30,6 +32,18 @@ using namespace strand::spec;
 static int g_fail = 0, g_checks = 0;
 static bool g_verbose = false;
 static const char* g_only = 0; // -case NAME: per-frame errors for one case
+static const char* g_prefix = 0; // -only P1,P2: golden cases whose names start with one of these, and nothing else
+static bool wanted(const std::string& name) {
+    if (!g_prefix) return true;
+    for (const char* p = g_prefix; *p;) {
+        const char* e = strchr(p, ',');
+        const size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len && name.compare(0, len, p, len) == 0) return true;
+        if (!e) break;
+        p = e + 1;
+    }
+    return false;
+}
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_fail++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 // ------------------------------------------------------------------ heap
@@ -54,6 +68,37 @@ extern "C" void strand_test_free(void* q) {
     free(p);
 }
 
+// ------------------------------------------------------------------ files
+// The pictures the engine reads (PicFiles), as the controller's file system would hold them: by id, in
+// memory. golden.txt gives each case's pictures ("pic <id> <hex>"). Handles are counted, and a read can
+// be made to fail.
+static std::map<std::string, std::vector<uint8_t>> g_files;
+static int g_openFiles = 0, g_opens = 0;
+static long g_reads = 0;
+static bool g_readFails = false;
+struct TestFile { std::string id; };
+static void* tfOpen(const char* id, uint32_t* size) {
+    auto it = g_files.find(id);
+    if (it == g_files.end()) return 0;
+    *size = (uint32_t)it->second.size();
+    g_openFiles++; g_opens++;
+    return new TestFile{ id };
+}
+static bool tfRead(void* h, uint32_t pos, uint8_t* buf, uint32_t len) {
+    g_reads++;
+    auto it = g_files.find(((TestFile*)h)->id);
+    if (g_readFails || it == g_files.end() || (uint64_t)pos + len > it->second.size()) return false;
+    memcpy(buf, it->second.data() + pos, len);
+    return true;
+}
+static void tfClose(void* h) { g_openFiles--; delete (TestFile*)h; }
+static const PicFiles TEST_FILES = { tfOpen, tfRead, tfClose };
+static std::vector<uint8_t> unhex(const std::string& h) {
+    std::vector<uint8_t> b(h.size() / 2);
+    for (size_t i = 0; i < b.size(); i++) b[i] = (uint8_t)strtoul(h.substr(i * 2, 2).c_str(), 0, 16);
+    return b;
+}
+
 // ------------------------------------------------------------------ golden
 static bool applyLine(Config& c, const std::string& cmd, std::istringstream& ss, std::string& err) {
     std::string a, b;
@@ -71,6 +116,8 @@ static bool applyLine(Config& c, const std::string& cmd, std::istringstream& ss,
     else if (cmd == "w") { float v; ss >> v; ok = c.addWeight(v); }
     else if (cmd == "pos") { float v; ss >> v; ok = c.addPosition(v); }
     else if (cmd == "speed") { float v; ss >> v; c.setSpeed(v); }
+    else if (cmd == "img") { int w, h; ss >> a >> w >> h; ok = c.setImage(a.c_str(), w, h); }
+    else if (cmd == "pic") { ss >> a >> b; g_files[a] = unhex(b); }
     else return true;
     if (!ok) err = cmd + " " + a + " rejected";
     return ok;
@@ -91,6 +138,7 @@ static void runGolden(const char* path) {
     while (std::getline(in, line)) {
         if (line.compare(0, 5, "case ") != 0) continue;
         name = line.substr(5);
+        if (!wanted(name)) continue;
         // a plain look is one layer; "layers K" starts a stack, and each "layer" line the next layer
         std::vector<LayerSpec> layers(1);
         int n = 0, nLayers = 0; double tol = 3e-3, tolBig = 3e-3, outliers = 0; uint32_t seed = 1; int frames = 0;
@@ -195,6 +243,8 @@ static void runGolden(const char* path) {
         g_checks++;
     }
     printf("  %d cases: %d looks (each also as a stack of one, bit for bit) and %d stacks; each also with the stack's own frame (%d of them compact)\n", cases, asOne, stacks, g_compact);
+    CHECK(g_openFiles == 0, "golden: %d picture files left open", g_openFiles);
+    g_files.clear();
     printf("  max abs error per effect (linear light), t <= 100 s and t > 100 s:\n");
     printf("  %-12s %5s %6s %10s %-26s %10s %s\n", "effect", "cases", "failed", "t<=100", "worst case", "t>100", "worst case");
     for (auto& kv : byFx) printf("  %-12s %5d %6d %10.2g %-26s %10.2g %s\n", kv.first.c_str(), kv.second.cases, kv.second.failed, kv.second.worst, kv.second.worstCase.c_str(), kv.second.worstBig, kv.second.worstBigCase.c_str());
@@ -433,6 +483,31 @@ static void runStack() {
         // into the caller's buffer: the scratch alone
         Stack out2; out2.begin(157, 0, true); out2.add(tw, 0, 0, 1); out2.add(tw, 0, 0, 1);
         CHECK(!out2.compact() && out2.frameBytes() == 157 * sizeof(Color), "caller's frame: %zu bytes of scratch", out2.frameBytes());
+        // one layer with an effect among solid ones (it not drawing straight into the frame): no frame, its scratch
+        // alone, and each light laid together as it is read, bit for bit what the caller's frame gets
+        {
+            const Config sol = mk("solid", { "FEFEFF" }), sol2 = mk("solid", { "2040FF" });
+            const Range two[2] = { { 10, 60 }, { 90, 150 } }, mid = { 40, 100 };
+            for (int v = 0; v < 3; v++) {
+                const size_t before = g_live;
+                Stack lz, ref; lz.begin(157); ref.begin(157, 0, true);
+                for (Stack* s : { &lz, &ref }) {
+                    if (s == &ref) { lz.prepare(); CHECK(lz.stateBytes() == g_live - before, "lazy %d: stateBytes() %zu, on the heap %zu", v, lz.stateBytes(), g_live - before); }
+                    if (v == 0) { s->add(sol, 0, 0, 1); s->add(tw, 0, 0, 1); }
+                    else if (v == 1) { s->add(sol, 0, 0, 0.4f); s->add(tw, two, 2, 0.7f); s->add(sol2, &mid, 1, 0.5f); }
+                    else { s->add(tw, two, 2, 1); s->add(sol2, &mid, 1, 1); }   // the effect at the bottom, on two runs
+                    s->seed(v == 2 ? 0 : 1, 77);
+                }
+                const uint16_t m = v == 0 ? 157 : 112;
+                CHECK(!lz.compact() && lz.frameBytes() == (size_t)m * sizeof(Color), "lazy %d: frame %zu bytes, want the effect layer's scratch alone (%zu)", v, lz.frameBytes(), (size_t)m * sizeof(Color));
+                std::vector<Color> a(157), b(157);
+                bool same = true;
+                for (int f = 0; f < 40; f++) { frameOf(lz, 1.0f / 30, a); ref.render(1.0f / 30, b.data()); if (memcmp(a.data(), b.data(), sizeof(Color) * 157)) same = false; }
+                uint8_t px[157 * 3], want[157 * 3];
+                lz.rgb8(0, 157, 0.8f, px); toRGB8(b.data(), 157, 0.8f, want);
+                CHECK(same && !memcmp(px, want, sizeof px), "lazy %d: the lights differ from the caller's frame", v);
+            }
+        }
     }
 
     // the compact frame holds light as 16-bit floats: any level to 1 part in 2000, bytes the same
@@ -479,6 +554,17 @@ static void runStack() {
         st.add(L[0].cfg, 0, 0, 1);
         const bool second = st.add(L[1].cfg, 0, 0, 1), third = st.add(mk("solid"), 0, 0, 1);
         CHECK(!second && !third && st.layers() == 1 && st.asked() == 3, "layers above one that did not fit must wait (layers %d, asked %d)", st.layers(), st.asked());
+        // a bottom budget holds the bottom layer to it as well: past it, nothing plays (dark), and nothing is left on the heap
+        for (size_t bb : { upTo[1] - 1, upTo[1] }) {
+            const size_t before = g_live;
+            Stack sb; sb.begin(157, 0, false, bb);
+            const bool first = sb.add(L[0].cfg, 0, 0, 1), next = sb.add(L[1].cfg, 0, 0, 1);
+            const bool fits = bb >= upTo[1];
+            CHECK(first == fits && next == fits && sb.layers() == (fits ? 2 : 0) && sb.asked() == 2, "bottom budget %zu: layers %d (asked %d)", bb, sb.layers(), sb.asked());
+            std::vector<Color> o(157); frameOf(sb, 0.03f, o);
+            bool dark = true; for (auto& c : o) if (c.r != 0 || c.g != 0 || c.b != 0) dark = false;
+            CHECK(fits || (dark && sb.stateBytes() == 0 && g_live == before), "bottom budget %zu: a stack with no layer must be dark and hold nothing (%zu)", bb, g_live - before);
+        }
     }
 
     // out of memory: every allocation of a build fails in turn (alone, then with every later one).
@@ -626,7 +712,7 @@ static bool near(float a, float b, float tol = 1e-5f) { return std::fabs(a - b) 
 static void runConfig() {
     printf("== config (setters, defaults, clamping, colors)\n");
     // {"fx":"twinkle","over":"glints","C":["FF3500","00FF00*0.4","FF8000!"],"seq":[["FF0000",4],["off",1]],"base":"000000",
-    //  "o":{"cool":true,"density":0.6,"burstSides":"fwd","hold":1e9,"glintColor":"gold","glint":["FFF3E4"],"bogus":1}}
+    //  "o":{"stepSet":true,"density":0.6,"burstSides":"fwd","hold":1e9,"glintColor":"gold","glint":["FFF3E4"],"bogus":1}}
     Config c;
     CHECK(c.setFx("twinkle"), "fx");
     CHECK(c.setOverlay("glints"), "over");
@@ -636,7 +722,7 @@ static void runConfig() {
     CHECK(c.addPatternStep("FF0000", 4), "seq0");
     CHECK(c.addPatternStep("off", 1), "seq1");
     CHECK(c.setBase("000000"), "base");
-    CHECK(c.setBool("cool", true), "cool");
+    CHECK(c.setBool("stepSet", true), "stepSet");
     CHECK(c.setNumber("density", 0.6f), "density");
     CHECK(c.setString("burstSides", "fwd"), "burstSides");
     CHECK(c.setNumber("hold", 1e9f), "hold");
@@ -677,7 +763,7 @@ static void runConfig() {
 
     // resolved values
     CHECK(near(c.get(K_density), 0.6f), "explicit density");
-    CHECK(c.get(K_cool) == 1, "explicit bool");
+    CHECK(c.get(K_stepSet) == 1, "explicit bool");
     CHECK(c.get(K_hold) == INF, "Forever kept");
     CHECK(c.get(K_burstSides) == OPT_fwd && c.get(K_glintColor) == OPT_gold, "selects as option ids");
     CHECK(c.get(K_dir) == OPT_UNKNOWN, "unknown option stored as OPT_UNKNOWN (fx.js keeps the string, matching no branch)");
@@ -687,6 +773,7 @@ static void runConfig() {
     CHECK(near(c.get(K_baseLevel), 1), "base default");
     CHECK(c.get(K_speed) == 0, "key not in this look's specs: 0 (undefined)");
     c.setNumber("density", 5); CHECK(c.get(K_density) == 1, "clamped to max");
+    { Config z; z.setFx("twinkle"); CHECK(z.setString("density", "1000") && z.get(K_density) == 1 && z.setString("rise", "500") && near(z.get(K_rise), 2.45f, 1e-3f) && z.setString("hold", "1000") && z.get(K_hold) == INF, "a range setting given as text is a slider position (fx.js compile)"); }
     c.setNumber("density", 0); CHECK(near(c.get(K_density), 0.01f), "clamped to min (no zero flag)");
     c.setNumber("rest", 0); CHECK(c.get(K_rest) == 0, "zero flag keeps 0");
     c.setNumber("rest", 0.001f); CHECK(near(c.get(K_rest), 0.005f), "zero flag, below min clamps to min");
@@ -822,7 +909,7 @@ static void runBackground() {
         CHECK(same(a, b), "%s: bg must win over base", what);
         // static and blends take the first background color as the fill of their palette table, at any
         // level, in place of a background pass: for them only the settings must change nothing
-        if (fx == FX_static || fx == FX_blends) {
+        if (fx == FX_static || fx == FX_blends || fx == FX_wblends) {
             Config set; look(set); set.setBase("3B6EFF"); set.set(K_bgRoom, 0.6f); set.set(K_bgMove, OPT_aurora); set.set(K_baseLevel, 0);
             bgFrames(set, 157, b);
             CHECK(same(a, b), "%s: the background's settings must not touch the palette table", what);
@@ -969,11 +1056,115 @@ static void runRam() {
     runRamStacks();
 }
 
+// ------------------------------------------------------------------ photo
+static std::vector<uint8_t> picFile(int w, int h, uint32_t seed) {
+    std::vector<uint8_t> f(8 + (size_t)w * h * 3);
+    memcpy(f.data(), "SPC1", 4); f[4] = (uint8_t)w; f[5] = (uint8_t)(w >> 8); f[6] = (uint8_t)h; f[7] = (uint8_t)(h >> 8);
+    for (size_t i = 8; i < f.size(); i++) { seed = seed * 1664525u + 1013904223u; f[i] = (uint8_t)(seed >> 24); }
+    return f;
+}
+static double lightOf(Engine& e, uint16_t n, float t) {
+    std::vector<Color> v(n);
+    e.render(t, 1.0f / 32, v.data());
+    double sum = 0;
+    for (auto& c : v) sum += c.r + c.g + c.b;
+    return sum;
+}
+static Config photoLook(const char* id, int w, int h, const char* colors = "own") {
+    Config c = mk("picture");
+    c.setString("pattern", "photo"); c.setString("colors", colors); c.setNumber("dur", 5);
+    CHECK(c.setImage(id, w, h), "setImage %s %d x %d", id, w, h);
+    return c;
+}
+static void runPhoto() {
+    printf("== photo (your own pictures from files)\n");
+    g_files.clear(); g_openFiles = g_opens = 0;
+    {
+        Config c; c.clear();
+        CHECK(!c.setImage("0A1B2C3D", 4, 4) && !c.img[0], "img: upper-case hex taken");
+        CHECK(!c.setImage("0a1b2c3", 4, 4) && !c.setImage("0a1b2c3d0", 4, 4) && !c.setImage("0a1b2c3g", 4, 4), "img: a bad id taken");
+        CHECK(!c.setImage("0a1b2c3d", 0, 4) && !c.setImage("0a1b2c3d", 301, 4) && !c.setImage("0a1b2c3d", 4, 481), "img: a bad size taken");
+        CHECK(c.setImage("0a1b2c3d", 300, 480) && !strcmp(c.img, "0a1b2c3d") && c.imgW == 300 && c.imgH == 480, "img: 300 x 480 refused");
+        c.clear();
+        CHECK(!c.img[0] && !c.imgW, "img: clear() keeps it");
+    }
+    // no file yet: dark, and the engine looks for it again every 50 frames; once it is there it plays
+    {
+        Engine e;
+        CHECK(e.configure(photoLook("00000001", 10, 8), 30), "photo: configure without its file");
+        CHECK(g_opens == 0 && lightOf(e, 30, 0.1f) == 0, "photo: plays without its file");
+        g_files["00000001"] = picFile(10, 8, 1);
+        int frames = 0;
+        while (frames < 60 && lightOf(e, 30, 0.1f + frames * 0.03f) == 0) frames++;
+        CHECK(frames > 0 && frames <= 50 && g_openFiles == 1, "photo: a file that arrives later plays after %d frames (%d open)", frames, g_openFiles);
+        // reads only as it moves on to a new row: 8 rows in 5 s, so 40 frames of 1/32 s read a few rows, not 80
+        const long r0 = g_reads;
+        for (int k = 0; k < 40; k++) lightOf(e, 30, 1.0f + k / 32.0f);
+        CHECK(g_reads - r0 <= 10, "photo: %ld reads for 40 frames over 1.25 s (8 rows in 5 s)", g_reads - r0);
+        // a read that fails: dark, the file closed, then opened again
+        g_readFails = true;
+        CHECK(lightOf(e, 30, 3.3f) == 0 && g_openFiles == 0, "photo: a failed read plays or keeps its file (%d open)", g_openFiles);
+        g_readFails = false;
+        frames = 0;
+        while (frames < 60 && lightOf(e, 30, 3.4f + frames * 0.03f) == 0) frames++;
+        CHECK(frames <= 50 && g_openFiles == 1, "photo: after a failed read it doesn't come back (%d frames)", frames);
+        // configured again (a new look): the old file goes back first
+        CHECK(e.configure(photoLook("00000001", 10, 8, "mine"), 30) && g_openFiles == 1 && lightOf(e, 30, 1) > 0, "photo: reconfigured, %d open", g_openFiles);
+        CHECK(e.configure(mk("twinkle"), 30) && g_openFiles == 0, "photo: another look keeps the file open (%d)", g_openFiles);
+    }
+    CHECK(g_openFiles == 0, "photo: %d files open after the engine went", g_openFiles);
+    // files that are not the look's picture play dark: not "SPC1", another size in the header, a short file
+    {
+        struct Bad { const char* what; std::vector<uint8_t> f; } bad[4] = { { "magic", picFile(10, 8, 2) }, { "width", picFile(11, 8, 2) }, { "height", picFile(10, 9, 2) }, { "short", picFile(10, 8, 2) } };
+        bad[0].f[3] = '2';
+        bad[3].f.pop_back();
+        for (auto& b : bad) {
+            g_files["00000002"] = b.f;
+            Engine e;
+            e.configure(photoLook("00000002", 10, 8), 30);
+            CHECK(lightOf(e, 30, 1) == 0 && g_openFiles == 0, "photo: a bad file (%s) plays, %d open", b.what, g_openFiles);
+        }
+        g_files["00000002"] = picFile(10, 8, 2);
+        Engine e;
+        CHECK(e.configure(photoLook("00000002", 10, 8), 30) && lightOf(e, 30, 1) > 0 && g_openFiles == 1, "photo: the good file doesn't play");
+    }
+    // stacks: each layer its own file, all closed when the stack is begun again; a layer that does not fit closes its file
+    {
+        g_files["00000003"] = picFile(300, 480, 3);
+        Stack st;
+        st.begin(157);
+        for (int k = 0; k < 4; k++) { Range r = { k * 40, k * 40 + 30 }; CHECK(st.add(photoLook(k & 1 ? "00000003" : "00000001", k & 1 ? 300 : 10, k & 1 ? 480 : 8, k & 2 ? "mine" : "own"), &r, 1, 1), "photo: stack layer %d", k); }
+        CHECK(st.prepare() && g_openFiles == 4, "photo: 4 layers, %d files open", g_openFiles);
+        std::vector<Color> out(157);
+        for (int k = 0; k < 30; k++) frameOf(st, 0.25f, out);
+        double sum = 0; for (auto& c : out) sum += c.r + c.g + c.b;
+        CHECK(sum > 0 && finiteFrame(out), "photo: the stack plays dark");
+        st.begin(157, 1); // a budget of one byte: only the bottom layer is taken
+        for (int k = 0; k < 4; k++) st.add(photoLook("00000003", 300, 480), 0, 0, 1);
+        CHECK(st.layers() == 1 && g_openFiles == 1, "photo: layers left out keep their files (%d layers, %d open)", st.layers(), g_openFiles);
+        printf("  a layer with a 300 x 480 picture holds %zu bytes (its two rows: %d)\n", st.layerBytes(0), 2 * 900);
+        st.begin(0);
+        CHECK(g_openFiles == 0, "photo: %d files open after the stack was begun again", g_openFiles);
+    }
+    // no PicFiles at all: dark, nothing opened
+    {
+        setPicFiles(0);
+        Engine e;
+        e.configure(photoLook("00000001", 10, 8), 30);
+        CHECK(lightOf(e, 30, 1) == 0 && g_openFiles == 0, "photo: plays with no files to read from");
+        setPicFiles(&TEST_FILES);
+    }
+    CHECK(g_openFiles == 0, "photo: %d files left open", g_openFiles);
+    g_files.clear();
+}
+
 int main(int argc, char** argv) {
     const char* golden = "build/golden.txt";
-    for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "-v")) g_verbose = true; else if (!strcmp(argv[i], "-case") && i + 1 < argc) g_only = argv[++i]; else golden = argv[i]; }
+    for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "-v")) g_verbose = true; else if (!strcmp(argv[i], "-case") && i + 1 < argc) g_only = argv[++i]; else if (!strcmp(argv[i], "-only") && i + 1 < argc) g_prefix = argv[++i]; else golden = argv[i]; }
+    setPicFiles(&TEST_FILES);
     runConfig();
     runGolden(golden);
+    runPhoto();
     runStack();
     runWeights();
     runBackground();

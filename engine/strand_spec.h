@@ -22,6 +22,8 @@ static const float INF = 1000000000.0f; // "Forever" / "Never"
 static const uint8_t BG_MAX = 6; // background colors a look can have
 static const uint8_t LAYER_MAX = 4; // layers a look can stack
 static const uint8_t AT_MAX = 8; // ranges of lights a layer's "at" can list
+static const uint16_t PHOTO_W_MAX = 300, PHOTO_H_MAX = 480; // Picture's own picture (pattern photo): most columns and rows
+static const uint8_t PIC_OWN_COUNT = 8; // built-in pictures with colors of their own (PIC_OWN_* below)
 
 enum Fx : uint8_t {
     FX_spread = 0,
@@ -55,7 +57,11 @@ enum Fx : uint8_t {
     FX_gradient = 28,
     FX_static = 29,
     FX_blends = 30,
-    FX_COUNT = 31
+    FX_wblends = 31,
+    FX_bloom = 32,
+    FX_rblends = 33,
+    FX_picture = 34,
+    FX_COUNT = 35
 };
 enum Over : uint8_t {
     OVER_none = 0,
@@ -68,13 +74,13 @@ enum Key : uint8_t {
     K_darkGap = 1,
     K_fadeShape = 2,
     K_blocks = 3,
-    K_shimmer = 4,
-    K_shimmerCycle = 5,
-    K_speed = 6,
-    K_dir = 7,
-    K_steps = 8,
-    K_flipEvery = 9,
-    K_bounceLen = 10,
+    K_speed = 4,
+    K_dir = 5,
+    K_steps = 6,
+    K_flipEvery = 7,
+    K_bounceLen = 8,
+    K_shimmer = 9,
+    K_shimmerCycle = 10,
     K_density = 11,
     K_random = 12,
     K_stepSet = 13,
@@ -87,108 +93,163 @@ enum Key : uint8_t {
     K_fadeCurve = 20,
     K_peakVar = 21,
     K_rest = 22,
-    K_cool = 23,
-    K_fixed = 24,
-    K_burst = 25,
-    K_burstReach = 26,
-    K_burstReachVar = 27,
-    K_burstDelay = 28,
-    K_burstFalloff = 29,
-    K_burstSides = 30,
-    K_burstColor = 31,
-    K_period = 32,
-    K_holdTop = 33,
-    K_holdBottom = 34,
-    K_depth = 35,
-    K_shape = 36,
-    K_waves = 37,
-    K_second = 38,
-    K_gap2 = 39,
-    K_sharp = 40,
-    K_style = 41,
-    K_edge = 42,
-    K_shuffle = 43,
-    K_flicker = 44,
-    K_rate = 45,
-    K_redden = 46,
-    K_calm = 47,
-    K_gust = 48,
-    K_night = 49,
-    K_nightLen = 50,
-    K_helper = 51,
-    K_span = 52,
-    K_width = 53,
-    K_scale = 54,
-    K_drift = 55,
-    K_ripple = 56,
-    K_contrast = 57,
-    K_heads = 58,
-    K_headSize = 59,
-    K_headSpread = 60,
-    K_bounce = 61,
-    K_whiteHead = 62,
-    K_tail = 63,
-    K_sparkle = 64,
-    K_size = 65,
-    K_frags = 66,
-    K_life = 67,
-    K_zone = 68,
-    K_crackle = 69,
-    K_flash = 70,
-    K_twoColor = 71,
-    K_pause = 72,
-    K_count = 73,
-    K_gap = 74,
-    K_blinkEvery = 75,
-    K_fadeIn = 76,
-    K_tw = 77,
-    K_twCycle = 78,
-    K_every = 79,
-    K_swell = 80,
-    K_gravity = 81,
-    K_trail = 82,
-    K_splash = 83,
-    K_cycle = 84,
-    K_spark = 85,
-    K_origin = 86,
-    K_dots = 87,
-    K_trailFade = 88,
-    K_ringSpeed = 89,
-    K_paintOver = 90,
-    K_dur = 91,
-    K_height = 92,
-    K_stretch = 93,
-    K_scramble = 94,
-    K_smooth = 95,
-    K_restless = 96,
-    K_swapEvery = 97,
-    K_bed = 98,
-    K_colors = 99,
-    K_reverse = 100,
-    K_pool = 101,
-    K_poolFade = 102,
-    K_flocks = 103,
-    K_turn = 104,
-    K_glintRate = 105,
-    K_glintFade = 106,
-    K_glintSize = 107,
-    K_glintColor = 108,
-    K_glintBurst = 109,
-    K_glintReach = 110,
-    K_glintReachVar = 111,
-    K_glintDelay = 112,
-    K_glintFalloff = 113,
-    K_glintSides = 114,
-    K_glintBurstColor = 115,
-    K_flashes = 116,
-    K_power = 117,
-    K_tint = 118,
-    K_baseLevel = 119,
-    K_bgMove = 120,
-    K_bgSpeed = 121,
-    K_bgRoom = 122,
-    K_soft = 123,
-    K_COUNT = 124
+    K_fixed = 23,
+    K_burst = 24,
+    K_burstReach = 25,
+    K_burstReachVar = 26,
+    K_burstDelay = 27,
+    K_burstFalloff = 28,
+    K_burstSides = 29,
+    K_burstColor = 30,
+    K_period = 31,
+    K_holdTop = 32,
+    K_holdBottom = 33,
+    K_depth = 34,
+    K_shape = 35,
+    K_waves = 36,
+    K_outOfStep = 37,
+    K_flip = 38,
+    K_second = 39,
+    K_gap2 = 40,
+    K_sharp = 41,
+    K_style = 42,
+    K_edge = 43,
+    K_shuffle = 44,
+    K_flicker = 45,
+    K_rate = 46,
+    K_redden = 47,
+    K_calm = 48,
+    K_gust = 49,
+    K_size = 50,
+    K_sizeVar = 51,
+    K_night = 52,
+    K_nightLen = 53,
+    K_helper = 54,
+    K_span = 55,
+    K_width = 56,
+    K_scale = 57,
+    K_drift = 58,
+    K_ripple = 59,
+    K_contrast = 60,
+    K_crest = 61,
+    K_wobble = 62,
+    K_driftVar = 63,
+    K_chaos = 64,
+    K_blend = 65,
+    K_heads = 66,
+    K_headSize = 67,
+    K_headSpread = 68,
+    K_bounce = 69,
+    K_whiteHead = 70,
+    K_tail = 71,
+    K_sparkle = 72,
+    K_speedVar = 73,
+    K_keep = 74,
+    K_frags = 75,
+    K_life = 76,
+    K_zone = 77,
+    K_crackle = 78,
+    K_flash = 79,
+    K_twoColor = 80,
+    K_flashSize = 81,
+    K_pause = 82,
+    K_clear = 83,
+    K_count = 84,
+    K_gap = 85,
+    K_blinkEvery = 86,
+    K_fadeIn = 87,
+    K_fadeOut = 88,
+    K_blinkLen = 89,
+    K_tw = 90,
+    K_twCycle = 91,
+    K_wind = 92,
+    K_every = 93,
+    K_swell = 94,
+    K_gravity = 95,
+    K_trail = 96,
+    K_splash = 97,
+    K_cycle = 98,
+    K_splashSize = 99,
+    K_spark = 100,
+    K_cool = 101,
+    K_origin = 102,
+    K_colors = 103,
+    K_dots = 104,
+    K_trailFade = 105,
+    K_ringSpeed = 106,
+    K_paintOver = 107,
+    K_dur = 108,
+    K_height = 109,
+    K_heading = 110,
+    K_soft = 111,
+    K_stretch = 112,
+    K_scramble = 113,
+    K_smooth = 114,
+    K_restless = 115,
+    K_swapEvery = 116,
+    K_start = 117,
+    K_bed = 118,
+    K_reach = 119,
+    K_reverse = 120,
+    K_pool = 121,
+    K_poolFade = 122,
+    K_flocks = 123,
+    K_turn = 124,
+    K_glintRate = 125,
+    K_glintFade = 126,
+    K_glintSize = 127,
+    K_glintColor = 128,
+    K_glintBurst = 129,
+    K_glintReach = 130,
+    K_glintReachVar = 131,
+    K_glintDelay = 132,
+    K_glintFalloff = 133,
+    K_glintSides = 134,
+    K_glintBurstColor = 135,
+    K_flashes = 136,
+    K_power = 137,
+    K_tint = 138,
+    K_baseLevel = 139,
+    K_bgMove = 140,
+    K_bgSpeed = 141,
+    K_bgRoom = 142,
+    K_rwidth = 143,
+    K_rmove = 144,
+    K_run = 145,
+    K_layout = 146,
+    K_shift = 147,
+    K_marquee = 148,
+    K_place = 149,
+    K_pick = 150,
+    K_grow = 151,
+    K_growShape = 152,
+    K_push = 153,
+    K_shrink = 154,
+    K_flow = 155,
+    K_wander = 156,
+    K_together = 157,
+    K_ends = 158,
+    K_overlap = 159,
+    K_edgeVar = 160,
+    K_minRun = 161,
+    K_pattern = 162,
+    K_tilt = 163,
+    K_stars = 164,
+    K_send = 165,
+    K_spread = 166,
+    K_reachVar = 167,
+    K_ease = 168,
+    K_front = 169,
+    K_way = 170,
+    K_len = 171,
+    K_under = 172,
+    K_sizePct = 173,
+    K_pace = 174,
+    K_regions = 175,
+    K_breathe = 176,
+    K_slide = 177,
+    K_uneven = 178,
+    K_COUNT = 179
 };
 enum Opt : uint8_t {
     OPT_even = 0,
@@ -213,18 +274,43 @@ enum Opt : uint8_t {
     OPT_oneway = 19,
     OPT_stack = 20,
     OPT_one = 21,
-    OPT_fire = 22,
-    OPT_palette = 23,
-    OPT_item = 24,
-    OPT_white = 25,
-    OPT_gold = 26,
-    OPT_blue = 27,
-    OPT_violet = 28,
-    OPT_still = 29,
-    OPT_drift = 30,
-    OPT_breathe = 31,
-    OPT_aurora = 32,
-    OPT_COUNT = 33,
+    OPT_auto = 22,
+    OPT_fire = 23,
+    OPT_palette = 24,
+    OPT_item = 25,
+    OPT_white = 26,
+    OPT_gold = 27,
+    OPT_blue = 28,
+    OPT_violet = 29,
+    OPT_still = 30,
+    OPT_drift = 31,
+    OPT_breathe = 32,
+    OPT_aurora = 33,
+    OPT_repeat = 34,
+    OPT_mirror = 35,
+    OPT_blocks = 36,
+    OPT_diff = 37,
+    OPT_any = 38,
+    OPT_next = 39,
+    OPT_wrap = 40,
+    OPT_top = 41,
+    OPT_mix = 42,
+    OPT_all = 43,
+    OPT_slow = 44,
+    OPT_out = 45,
+    OPT_color = 46,
+    OPT_blends = 47,
+    OPT_camo = 48,
+    OPT_digicamo = 49,
+    OPT_agate = 50,
+    OPT_glass = 51,
+    OPT_leopard = 52,
+    OPT_tartan = 53,
+    OPT_tiedye = 54,
+    OPT_meteors = 55,
+    OPT_photo = 56,
+    OPT_mine = 57,
+    OPT_COUNT = 58,
     OPT_UNKNOWN = 255
 };
 enum Type : uint8_t { TYPE_RANGE = 0, TYPE_CHECK = 1, TYPE_SELECT = 2 };
@@ -256,77 +342,103 @@ static const uint32_t FX_HASH[FX_COUNT] STRAND_FLASH = {
     0x43EDBC4Bu, 0x848317F2u, 0xBDA12FDAu, 0x8EAB16D9u, 0xC9689889u, 0x651E0F17u,
     0xD1A3606Au, 0xD43B0D35u, 0x13B37B0Au, 0x2DD115E6u, 0xF23B7114u, 0x50640695u,
     0x89A3B5D3u, 0xD7DBDCDAu, 0xADA7AFDBu, 0xB1407AF4u, 0x9CF0B2A5u, 0xD290C23Bu,
-    0x2459CD31u,
+    0x2459CD31u, 0x0A7CCAF2u, 0xE4EE9EDCu, 0x4845C461u, 0x312FD389u,
 };
 static const uint32_t OVER_HASH[OVER_COUNT] STRAND_FLASH = {
     0x811C9DC5u, 0x17BD3C74u, 0x931E8091u,
 };
 static const uint32_t KEY_HASH[K_COUNT] STRAND_FLASH = {
-    0xDEDFE762u, 0x5585D7EFu, 0x32A04DBCu, 0x160DA1C3u, 0x122417F4u, 0xE40C3A8Au,
-    0x7B80C780u, 0xE962B194u, 0x2C35B134u, 0xCECA6455u, 0xD15F0694u, 0x72B9059Bu,
+    0xDEDFE762u, 0x5585D7EFu, 0x32A04DBCu, 0x160DA1C3u, 0x7B80C780u, 0xE962B194u,
+    0x2C35B134u, 0xCECA6455u, 0xD15F0694u, 0x122417F4u, 0xE40C3A8Au, 0x72B9059Bu,
     0x144F0C62u, 0xF7B3A275u, 0xB52F0137u, 0xE52B80E0u, 0xADC649B8u, 0xF16D8413u,
-    0x892E4CA0u, 0x5307EF91u, 0x493A33A2u, 0x6BDBE57Fu, 0xEABD3D97u, 0xF03E2ABCu,
-    0xB3F55BF9u, 0xFD3600A1u, 0x767CBE34u, 0xCF68FF35u, 0xC04E6574u, 0x02023149u,
-    0x6EBED19Bu, 0xCC0FA1E4u, 0x99C94704u, 0xFBCE3C13u, 0x7C512EEBu, 0xFE759EEAu,
-    0x9DC3D926u, 0x2BF53BE5u, 0xABF8D4DDu, 0x796A8147u, 0xBECA1D47u, 0xAC307ED6u,
-    0x56F6D83Cu, 0x790C294Eu, 0x0D7C428Fu, 0xAE839C67u, 0xD34E449Bu, 0xB2F18316u,
-    0x50DC5F0Eu, 0xE6DE9F61u, 0xD8979D88u, 0x21D3CC2Du, 0x290182C1u, 0x95876E1Fu,
-    0x82971C71u, 0x2E87EEA4u, 0x651E0F17u, 0x2A856173u, 0x0BC22610u, 0xD9F6DB62u,
-    0x1D9A6E74u, 0x3363663Du, 0xB4B8A970u, 0x0F39A863u, 0x2B1CD835u, 0x23A0D95Cu,
-    0xE3FB8372u, 0xE7C742DFu, 0x0390DC47u, 0x884B9456u, 0xAF85AD29u, 0x5444900Cu,
-    0x7084D38Du, 0x39B1DDF4u, 0x481721CFu, 0xACD99F08u, 0xADB24940u, 0x4A4554BCu,
-    0x5B1CCBA2u, 0x094EF704u, 0x6F6D08CEu, 0xD209FF45u, 0x76556943u, 0x96E31366u,
-    0x9EC703F1u, 0x3F2F216Au, 0xD97F9A4Fu, 0x20B2CFA9u, 0x1F9ABE2Du, 0xCFB35956u,
-    0xA6A6A911u, 0xD130EF00u, 0xD5BDBB42u, 0xD32ADE2Au, 0x3B3DF1FEu, 0x0174F6AFu,
-    0x9D9CE6BAu, 0x6961B59Du, 0x50AE46ECu, 0xF8F489B1u, 0x21506C05u, 0x91DD7983u,
-    0x42E0556Du, 0x58D41FDFu, 0x914BD27Au, 0xB3B3AF75u, 0x17148AD1u, 0x53ED40C6u,
-    0x398CAA7Eu, 0x18158B8Bu, 0x271F028Eu, 0x581322BBu, 0x7CA2CC6Eu, 0xD37024CBu,
-    0xC422B345u, 0xB50FEC0Au, 0x88029C75u, 0xF54F2346u, 0x5C35DE8Cu, 0x07DA252Eu,
-    0x9B015F53u, 0xDB327939u, 0xA47D016Du, 0xF449C4B5u,
+    0x892E4CA0u, 0x5307EF91u, 0x493A33A2u, 0x6BDBE57Fu, 0xEABD3D97u, 0xB3F55BF9u,
+    0xFD3600A1u, 0x767CBE34u, 0xCF68FF35u, 0xC04E6574u, 0x02023149u, 0x6EBED19Bu,
+    0xCC0FA1E4u, 0x99C94704u, 0xFBCE3C13u, 0x7C512EEBu, 0xFE759EEAu, 0x9DC3D926u,
+    0x2BF53BE5u, 0x6636D340u, 0xBAD71C66u, 0xABF8D4DDu, 0x796A8147u, 0xBECA1D47u,
+    0xAC307ED6u, 0x56F6D83Cu, 0x790C294Eu, 0x0D7C428Fu, 0xAE839C67u, 0xD34E449Bu,
+    0xB2F18316u, 0x50DC5F0Eu, 0x23A0D95Cu, 0xAB300EEDu, 0xE6DE9F61u, 0xD8979D88u,
+    0x21D3CC2Du, 0x290182C1u, 0x95876E1Fu, 0x82971C71u, 0x2E87EEA4u, 0x651E0F17u,
+    0x2A856173u, 0xD8AA9010u, 0xCC8ACDD0u, 0xEE66E645u, 0x4DB008BFu, 0x0BBC40D8u,
+    0x0BC22610u, 0xD9F6DB62u, 0x1D9A6E74u, 0x3363663Du, 0xB4B8A970u, 0x0F39A863u,
+    0x2B1CD835u, 0x8FCDDD11u, 0xEE7B9448u, 0xE3FB8372u, 0xE7C742DFu, 0x0390DC47u,
+    0x884B9456u, 0xAF85AD29u, 0x5444900Cu, 0x544E2B38u, 0x7084D38Du, 0x5C6E1222u,
+    0x39B1DDF4u, 0x481721CFu, 0xACD99F08u, 0xADB24940u, 0x82CB0E05u, 0xA8C64420u,
+    0x4A4554BCu, 0x5B1CCBA2u, 0x1414F107u, 0x094EF704u, 0x6F6D08CEu, 0xD209FF45u,
+    0x76556943u, 0x96E31366u, 0x9EC703F1u, 0x9F44B747u, 0x3F2F216Au, 0xF03E2ABCu,
+    0xD97F9A4Fu, 0xF8F489B1u, 0x20B2CFA9u, 0x1F9ABE2Du, 0xCFB35956u, 0xA6A6A911u,
+    0xD130EF00u, 0xD5BDBB42u, 0x9F481715u, 0xF449C4B5u, 0xD32ADE2Au, 0x3B3DF1FEu,
+    0x0174F6AFu, 0x9D9CE6BAu, 0x6961B59Du, 0x652B04DFu, 0x50AE46ECu, 0x4CFD5078u,
+    0x21506C05u, 0x91DD7983u, 0x42E0556Du, 0x58D41FDFu, 0x914BD27Au, 0xB3B3AF75u,
+    0x17148AD1u, 0x53ED40C6u, 0x398CAA7Eu, 0x18158B8Bu, 0x271F028Eu, 0x581322BBu,
+    0x7CA2CC6Eu, 0xD37024CBu, 0xC422B345u, 0xB50FEC0Au, 0x88029C75u, 0xF54F2346u,
+    0x5C35DE8Cu, 0x07DA252Eu, 0x9B015F53u, 0xDB327939u, 0xA47D016Du, 0x3C8F2C0Fu,
+    0x18AE8C84u, 0x2ACD4ECAu, 0xCAC17CFFu, 0x54019347u, 0x02ACE84Bu, 0xC8D632FCu,
+    0xFA41EDF8u, 0xBC82B1DAu, 0x90BDC837u, 0x876FFFDDu, 0xBBBA82F0u, 0xBDC81695u,
+    0xF23B7114u, 0xA2825D2Fu, 0x9743849Bu, 0x2765E008u, 0xC693010Du, 0xE636E0D0u,
+    0x873D0129u, 0x603A6206u, 0x622B0026u, 0x7261C8AFu, 0x494A00CEu, 0x91AEF219u,
+    0xF1535A9Fu, 0xE179DBD8u, 0x1CE2CB64u, 0x366ADB0Cu, 0x89193ACDu, 0x6DC52C63u,
+    0x715353EAu, 0xF17DF00Au, 0x4E624C06u, 0x5791E5E6u, 0xC8CCDB66u,
 };
 static const uint32_t OPT_HASH[OPT_COUNT] STRAND_FLASH = {
     0xEADC8C31u, 0x0174F6AFu, 0x82DB4D21u, 0x3530569Cu, 0xB2E0054Au, 0x32F46AD2u,
     0x058C4484u, 0x41387A9Eu, 0x3363663Du, 0xEA81EEA2u, 0x144F0C62u, 0x0BBC40D8u,
     0xCD0C4A3Bu, 0xA515AFBFu, 0x29F5189Bu, 0xDE776945u, 0xF6562DC3u, 0xE7555186u,
-    0x9743849Bu, 0x7B9D96F6u, 0x625163FFu, 0xBA2719EFu, 0x8EAB16D9u, 0xF4ECE2A0u,
-    0x9F3833E6u, 0xDE020766u, 0xEC66D793u, 0x82FBF5CDu, 0x7B6D57F2u, 0xC8028CD1u,
-    0x2E87EEA4u, 0x4E624C06u, 0x499B6781u,
+    0x9743849Bu, 0x7B9D96F6u, 0x625163FFu, 0xBA2719EFu, 0x923FA396u, 0x8EAB16D9u,
+    0xF4ECE2A0u, 0x9F3833E6u, 0xDE020766u, 0xEC66D793u, 0x82FBF5CDu, 0x7B6D57F2u,
+    0xC8028CD1u, 0x2E87EEA4u, 0x4E624C06u, 0x499B6781u, 0xD99BA82Au, 0x2FC941C2u,
+    0x160DA1C3u, 0x682C9C5Au, 0x2C29F04Du, 0x5CB68DE8u, 0x7FDBF4A5u, 0xA710DC3Cu,
+    0xD78F5B61u, 0x13254BC4u, 0x6D9542B8u, 0xAB1A365Fu, 0x3D7E6258u, 0x2459CD31u,
+    0x90EF0EF9u, 0x4B04A64Eu, 0x980BDF6Bu, 0xF203A92Bu, 0x51090802u, 0x293C288Fu,
+    0xCB1151B5u, 0x53ACFF1Eu, 0x812716E3u, 0x7E89EDB6u,
 };
 // Settings of each effect (FX_ROWS), each overlay (OVER_ROWS) and the background (BG_ROWS; its level,
 // baseLevel, is BASE_ROW), in fx.js order.
-static const Row ROWS[176] STRAND_FLASH = {
-    { 0x000B0000u, 0.0f, 1.0f, 60.0f }, // spread.fadeLen
+static const Row ROWS[323] STRAND_FLASH = {
+    { 0x00090091u, 1.0f, 1.0f, 200.0f }, // spread.run
     { 0x000B0001u, 0.0f, 1.0f, 100.0f }, // spread.darkGap
-    { 0x00000202u, 0.0f, 0.0f, 3.0f }, // spread.fadeShape
-    { 0x00000103u, 0.0f, 0.0f, 1.0f }, // spread.blocks
-    { 0x00000004u, 0.0f, 0.0f, 1.0f }, // spread.shimmer
-    { 0x00110005u, 3.0f, 0.1f, 600.0f }, // spread.shimmerCycle
+    { 0x00000292u, 34.0f, 0.0f, 3.0f }, // spread.layout
+    { 0x0000006Fu, 0.0f, 0.0f, 1.0f }, // spread.soft
+    { 0x000A0093u, 0.0f, 1.0f, 500.0f }, // spread.shift
+    { 0x00030004u, 0.0f, 0.02f, 500.0f }, // spread.speed
+    { 0x01000205u, 4.0f, 0.0f, 4.0f }, // spread.dir
+    { 0x00000094u, 0.0f, 0.0f, 1.0f }, // spread.marquee
+    { 0x00130007u, 0.0f, 0.5f, 3600.0f }, // spread.flipEvery
+    { 0x000B0008u, 0.0f, 1.0f, 1000.0f }, // spread.bounceLen
+    { 0x00000009u, 0.0f, 0.0f, 1.0f }, // spread.shimmer
+    { 0x0011000Au, 3.0f, 0.1f, 600.0f }, // spread.shimmerCycle
     { 0x000B0000u, 0.0f, 1.0f, 60.0f }, // chase.fadeLen
     { 0x000B0001u, 0.0f, 1.0f, 100.0f }, // chase.darkGap
-    { 0x00000202u, 0.0f, 0.0f, 3.0f }, // chase.fadeShape
-    { 0x00010006u, 2.5f, 0.02f, 500.0f }, // chase.speed
-    { 0x01000207u, 4.0f, 0.0f, 4.0f }, // chase.dir
-    { 0x00000108u, 0.0f, 0.0f, 1.0f }, // chase.steps
-    { 0x00130009u, 0.0f, 0.5f, 3600.0f }, // chase.flipEvery
-    { 0x000B000Au, 0.0f, 1.0f, 1000.0f }, // chase.bounceLen
+    { 0x02000202u, 0.0f, 0.0f, 3.0f }, // chase.fadeShape
+    { 0x00010004u, 2.5f, 0.02f, 500.0f }, // chase.speed
+    { 0x01000205u, 4.0f, 0.0f, 4.0f }, // chase.dir
+    { 0x00000094u, 0.0f, 0.0f, 1.0f }, // chase.marquee
+    { 0x00130007u, 0.0f, 0.5f, 3600.0f }, // chase.flipEvery
+    { 0x000B0008u, 0.0f, 1.0f, 1000.0f }, // chase.bounceLen
     { 0x000B0000u, 0.0f, 1.0f, 60.0f }, // breathe.fadeLen
     { 0x000B0001u, 0.0f, 1.0f, 100.0f }, // breathe.darkGap
-    { 0x00000202u, 0.0f, 0.0f, 3.0f }, // breathe.fadeShape
-    { 0x00110020u, 6.0f, 0.2f, 3600.0f }, // breathe.period
-    { 0x00130021u, 0.0f, 0.05f, 3600.0f }, // breathe.holdTop
-    { 0x00130022u, 0.0f, 0.05f, 3600.0f }, // breathe.holdBottom
-    { 0x00000023u, 0.6f, 0.0f, 1.0f }, // breathe.depth
-    { 0x00000224u, 1.0f, 0.0f, 3.0f }, // breathe.shape
-    { 0x00030025u, 0.0f, 0.05f, 20.0f }, // breathe.waves
+    { 0x02000202u, 0.0f, 0.0f, 3.0f }, // breathe.fadeShape
+    { 0x0011001Fu, 6.0f, 0.2f, 3600.0f }, // breathe.period
+    { 0x00130020u, 0.0f, 0.05f, 3600.0f }, // breathe.holdTop
+    { 0x00130021u, 0.0f, 0.05f, 3600.0f }, // breathe.holdBottom
+    { 0x00000022u, 0.6f, 0.0f, 1.0f }, // breathe.depth
+    { 0x02000223u, 1.0f, 0.0f, 3.0f }, // breathe.shape
+    { 0x00030024u, 0.0f, 0.05f, 20.0f }, // breathe.waves
+    { 0x00000025u, 0.0f, 0.0f, 1.0f }, // breathe.outOfStep
+    { 0x00000013u, 0.0f, 0.0f, 1.0f }, // breathe.durVar
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // breathe.flip
     { 0x000B0000u, 0.0f, 1.0f, 60.0f }, // heartbeat.fadeLen
     { 0x000B0001u, 0.0f, 1.0f, 100.0f }, // heartbeat.darkGap
-    { 0x00000202u, 0.0f, 0.0f, 3.0f }, // heartbeat.fadeShape
-    { 0x00110020u, 1.4f, 0.25f, 30.0f }, // heartbeat.period
-    { 0x00000026u, 0.6f, 0.0f, 1.0f }, // heartbeat.second
-    { 0x00000027u, 0.21f, 0.03f, 0.7f }, // heartbeat.gap2
-    { 0x00010028u, 0.14f, 0.01f, 1.0f }, // heartbeat.sharp
+    { 0x02000202u, 0.0f, 0.0f, 3.0f }, // heartbeat.fadeShape
+    { 0x0011001Fu, 1.4f, 0.25f, 30.0f }, // heartbeat.period
+    { 0x00000027u, 0.6f, 0.0f, 1.0f }, // heartbeat.second
+    { 0x00000028u, 0.21f, 0.03f, 0.7f }, // heartbeat.gap2
+    { 0x00030029u, 0.14f, 0.01f, 1.0f }, // heartbeat.sharp
     { 0x00000016u, 0.12f, 0.0f, 1.0f }, // heartbeat.rest
+    { 0x00030024u, 0.0f, 0.05f, 20.0f }, // heartbeat.waves
+    { 0x00000025u, 0.0f, 0.0f, 1.0f }, // heartbeat.outOfStep
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // heartbeat.flip
     { 0x0001000Bu, 0.55f, 0.01f, 1.0f }, // twinkle.density
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // twinkle.size
     { 0x0000000Cu, 1.0f, 0.0f, 1.0f }, // twinkle.random
     { 0x0000010Du, 0.0f, 0.0f, 1.0f }, // twinkle.stepSet
     { 0x0000000Eu, 1.0f, 0.0f, 1.0f }, // twinkle.timing
@@ -338,160 +450,314 @@ static const Row ROWS[176] STRAND_FLASH = {
     { 0x00010014u, 2.0f, 0.3f, 6.0f }, // twinkle.fadeCurve
     { 0x00000015u, 0.0f, 0.0f, 1.0f }, // twinkle.peakVar
     { 0x00030016u, 0.0f, 0.005f, 1.0f }, // twinkle.rest
-    { 0x00000117u, 0.0f, 0.0f, 1.0f }, // twinkle.cool
-    { 0x00000118u, 0.0f, 0.0f, 1.0f }, // twinkle.fixed
-    { 0x00030019u, 0.0f, 0.002f, 1.0f }, // twinkle.burst
-    { 0x0009001Au, 4.0f, 1.0f, 100.0f }, // twinkle.burstReach
-    { 0x0000001Bu, 0.5f, 0.0f, 1.0f }, // twinkle.burstReachVar
-    { 0x0013001Cu, 0.08f, 0.005f, 5.0f }, // twinkle.burstDelay
-    { 0x0000001Du, 0.6f, 0.0f, 1.0f }, // twinkle.burstFalloff
-    { 0x0200021Eu, 9.0f, 0.0f, 3.0f }, // twinkle.burstSides
-    { 0x0300021Fu, 11.0f, 0.0f, 2.0f }, // twinkle.burstColor
-    { 0x00010036u, 1.0f, 0.05f, 20.0f }, // aurora.scale
-    { 0x00030037u, 1.0f, 0.01f, 50.0f }, // aurora.drift
-    { 0x00030038u, 1.0f, 0.01f, 50.0f }, // aurora.ripple
-    { 0x00000039u, 0.8f, 0.0f, 1.0f }, // aurora.contrast
-    { 0x0000002Cu, 0.7f, 0.0f, 1.0f }, // wicks.flicker
-    { 0x0001002Du, 1.0f, 0.02f, 20.0f }, // wicks.rate
-    { 0x0000002Eu, 0.6f, 0.0f, 1.0f }, // wicks.redden
-    { 0x0000002Fu, 0.2f, 0.0f, 1.0f }, // wicks.calm
-    { 0x00030030u, 0.0f, 0.1f, 120.0f }, // wicks.gust
-    { 0x000A0031u, 0.0f, 1.0f, 8.0f }, // candles.night
-    { 0x00110032u, 1.6f, 0.2f, 3600.0f }, // candles.nightLen
-    { 0x00000133u, 1.0f, 0.0f, 1.0f }, // candles.helper
-    { 0x00010034u, 1.0f, 0.02f, 1.0f }, // candles.span
-    { 0x000B0035u, 0.0f, 1.0f, 60.0f }, // candles.width
-    { 0x0000002Cu, 0.7f, 0.0f, 1.0f }, // candles.flicker
-    { 0x0001002Du, 1.0f, 0.02f, 20.0f }, // candles.rate
-    { 0x0000002Eu, 0.6f, 0.0f, 1.0f }, // candles.redden
-    { 0x00010006u, 22.0f, 0.1f, 1000.0f }, // trail.speed
-    { 0x0009003Au, 2.0f, 1.0f, 100.0f }, // trail.heads
-    { 0x0009003Bu, 2.0f, 1.0f, 60.0f }, // trail.headSize
-    { 0x0000003Cu, 0.0f, 0.0f, 1.0f }, // trail.headSpread
-    { 0x04000207u, 4.0f, 0.0f, 2.0f }, // trail.dir
-    { 0x0000013Du, 0.0f, 0.0f, 1.0f }, // trail.bounce
-    { 0x0000013Eu, 0.0f, 0.0f, 1.0f }, // trail.whiteHead
-    { 0x0011003Fu, 0.45f, 0.02f, 120.0f }, // trail.tail
-    { 0x00000040u, 0.75f, 0.0f, 1.0f }, // trail.sparkle
-    { 0x0001002Du, 0.9f, 0.005f, 30.0f }, // burst.rate
-    { 0x00090041u, 12.0f, 1.0f, 500.0f }, // burst.size
-    { 0x00090042u, 5.0f, 1.0f, 40.0f }, // burst.frags
-    { 0x00110043u, 1.8f, 0.1f, 60.0f }, // burst.life
-    { 0x00010044u, 0.8f, 0.02f, 1.0f }, // burst.zone
-    { 0x00000045u, 0.4f, 0.0f, 1.0f }, // burst.crackle
-    { 0x00000146u, 1.0f, 0.0f, 1.0f }, // burst.flash
-    { 0x00000147u, 1.0f, 0.0f, 1.0f }, // burst.twoColor
+    { 0x00000117u, 0.0f, 0.0f, 1.0f }, // twinkle.fixed
+    { 0x00030018u, 0.0f, 0.002f, 1.0f }, // twinkle.burst
+    { 0x00090019u, 4.0f, 1.0f, 100.0f }, // twinkle.burstReach
+    { 0x0000001Au, 0.5f, 0.0f, 1.0f }, // twinkle.burstReachVar
+    { 0x0013001Bu, 0.08f, 0.005f, 5.0f }, // twinkle.burstDelay
+    { 0x0000001Cu, 0.6f, 0.0f, 1.0f }, // twinkle.burstFalloff
+    { 0x0300021Du, 9.0f, 0.0f, 3.0f }, // twinkle.burstSides
+    { 0x0400021Eu, 11.0f, 0.0f, 2.0f }, // twinkle.burstColor
+    { 0x00010039u, 1.0f, 0.05f, 20.0f }, // aurora.scale
+    { 0x0003003Au, 1.0f, 0.01f, 50.0f }, // aurora.drift
+    { 0x0003003Bu, 1.0f, 0.01f, 50.0f }, // aurora.ripple
+    { 0x0000003Cu, 0.8f, 0.0f, 1.0f }, // aurora.contrast
+    { 0x0001003Du, 2.0f, 0.25f, 8.0f }, // aurora.crest
+    { 0x0000003Eu, 0.5f, 0.0f, 1.0f }, // aurora.wobble
+    { 0x0000003Fu, 0.7f, 0.0f, 1.0f }, // aurora.driftVar
+    { 0x00000040u, 0.0f, 0.0f, 1.0f }, // aurora.chaos
+    { 0x00000041u, 0.55f, 0.0f, 1.0f }, // aurora.blend
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // aurora.flip
+    { 0x0000002Du, 0.7f, 0.0f, 1.0f }, // wicks.flicker
+    { 0x0001002Eu, 1.0f, 0.02f, 20.0f }, // wicks.rate
+    { 0x0000002Fu, 0.6f, 0.0f, 1.0f }, // wicks.redden
+    { 0x00000030u, 0.2f, 0.0f, 1.0f }, // wicks.calm
+    { 0x00030031u, 0.0f, 0.1f, 120.0f }, // wicks.gust
+    { 0x0001000Bu, 1.0f, 0.01f, 1.0f }, // wicks.density
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // wicks.size
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // wicks.sizeVar
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // wicks.peakVar
+    { 0x000A0034u, 0.0f, 1.0f, 8.0f }, // candles.night
+    { 0x00110035u, 1.6f, 0.2f, 3600.0f }, // candles.nightLen
+    { 0x00000136u, 1.0f, 0.0f, 1.0f }, // candles.helper
+    { 0x00010037u, 1.0f, 0.02f, 1.0f }, // candles.span
+    { 0x000B0038u, 0.0f, 1.0f, 60.0f }, // candles.width
+    { 0x0000002Du, 0.7f, 0.0f, 1.0f }, // candles.flicker
+    { 0x0001002Eu, 1.0f, 0.02f, 20.0f }, // candles.rate
+    { 0x0000002Fu, 0.6f, 0.0f, 1.0f }, // candles.redden
+    { 0x00000030u, 0.0f, 0.0f, 1.0f }, // candles.calm
+    { 0x00030031u, 0.0f, 0.1f, 120.0f }, // candles.gust
+    { 0x00010004u, 22.0f, 0.1f, 1000.0f }, // trail.speed
+    { 0x00090042u, 2.0f, 1.0f, 100.0f }, // trail.heads
+    { 0x00090043u, 2.0f, 1.0f, 60.0f }, // trail.headSize
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // trail.sizeVar
+    { 0x00000044u, 0.0f, 0.0f, 1.0f }, // trail.headSpread
+    { 0x05000205u, 4.0f, 0.0f, 2.0f }, // trail.dir
+    { 0x00000145u, 0.0f, 0.0f, 1.0f }, // trail.bounce
+    { 0x00000146u, 0.0f, 0.0f, 1.0f }, // trail.whiteHead
+    { 0x00110047u, 0.45f, 0.02f, 120.0f }, // trail.tail
+    { 0x00000048u, 0.75f, 0.0f, 1.0f }, // trail.sparkle
+    { 0x00000049u, 0.0f, 0.0f, 1.0f }, // trail.speedVar
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // trail.peakVar
+    { 0x0000014Au, 0.0f, 0.0f, 1.0f }, // trail.keep
+    { 0x0001002Eu, 0.9f, 0.005f, 30.0f }, // burst.rate
+    { 0x00090032u, 12.0f, 1.0f, 500.0f }, // burst.size
+    { 0x0009004Bu, 5.0f, 1.0f, 40.0f }, // burst.frags
+    { 0x0011004Cu, 1.8f, 0.1f, 60.0f }, // burst.life
+    { 0x0001004Du, 0.8f, 0.02f, 1.0f }, // burst.zone
+    { 0x0000004Eu, 0.4f, 0.0f, 1.0f }, // burst.crackle
+    { 0x0000014Fu, 1.0f, 0.0f, 1.0f }, // burst.flash
+    { 0x00000150u, 1.0f, 0.0f, 1.0f }, // burst.twoColor
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // burst.sizeVar
+    { 0x00010014u, 2.0f, 0.3f, 6.0f }, // burst.fadeCurve
+    { 0x00080051u, 3.0f, 1.0f, 31.0f }, // burst.flashSize
     { 0x00150010u, 3.0f, 0.1f, 86400.0f }, // procession.hold
     { 0x00130011u, 1.0f, 0.05f, 3600.0f }, // procession.fade
-    { 0x05000229u, 14.0f, 0.0f, 4.0f }, // procession.style
-    { 0x00000224u, 1.0f, 0.0f, 3.0f }, // procession.shape
-    { 0x000B002Au, 4.0f, 1.0f, 500.0f }, // procession.edge
-    { 0x0000012Bu, 0.0f, 0.0f, 1.0f }, // procession.shuffle
-    { 0x00010006u, 14.0f, 0.05f, 1000.0f }, // wipe.speed
-    { 0x06000229u, 18.0f, 0.0f, 3.0f }, // wipe.style
-    { 0x000B002Au, 0.0f, 1.0f, 500.0f }, // wipe.edge
-    { 0x00170048u, 0.0f, 0.05f, 86400.0f }, // wipe.pause
-    { 0x00010049u, 1.0f, 0.05f, 20.0f }, // eyes.count
-    { 0x00090041u, 1.0f, 1.0f, 20.0f }, // eyes.size
-    { 0x0009004Au, 2.0f, 1.0f, 60.0f }, // eyes.gap
-    { 0x0015004Bu, 2.5f, 0.3f, 600.0f }, // eyes.blinkEvery
-    { 0x00150043u, 5.0f, 0.3f, 3600.0f }, // eyes.life
-    { 0x0011004Cu, 0.6f, 0.02f, 60.0f }, // eyes.fadeIn
+    { 0x0600022Au, 14.0f, 0.0f, 4.0f }, // procession.style
+    { 0x02000223u, 1.0f, 0.0f, 3.0f }, // procession.shape
+    { 0x000B002Bu, 4.0f, 1.0f, 500.0f }, // procession.edge
+    { 0x0000012Cu, 0.0f, 0.0f, 1.0f }, // procession.shuffle
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // procession.flip
+    { 0x00010004u, 14.0f, 0.05f, 1000.0f }, // wipe.speed
+    { 0x0700022Au, 18.0f, 0.0f, 3.0f }, // wipe.style
+    { 0x000B002Bu, 0.0f, 1.0f, 500.0f }, // wipe.edge
+    { 0x00170052u, 0.0f, 0.05f, 86400.0f }, // wipe.pause
+    { 0x02000223u, 0.0f, 0.0f, 3.0f }, // wipe.shape
+    { 0x00000153u, 0.0f, 0.0f, 1.0f }, // wipe.clear
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // wipe.flip
+    { 0x00010054u, 1.0f, 0.05f, 20.0f }, // eyes.count
+    { 0x00090032u, 1.0f, 1.0f, 20.0f }, // eyes.size
+    { 0x00090055u, 2.0f, 1.0f, 60.0f }, // eyes.gap
+    { 0x00150056u, 2.5f, 0.3f, 600.0f }, // eyes.blinkEvery
+    { 0x0015004Cu, 5.0f, 0.3f, 3600.0f }, // eyes.life
+    { 0x00110057u, 0.6f, 0.02f, 60.0f }, // eyes.fadeIn
+    { 0x00130058u, 0.0f, 0.02f, 60.0f }, // eyes.fadeOut
+    { 0x00110059u, 0.18f, 0.03f, 3.0f }, // eyes.blinkLen
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // eyes.sizeVar
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // eyes.peakVar
     { 0x0001000Bu, 1.0f, 0.02f, 30.0f }, // snow.density
-    { 0x00090041u, 1.0f, 1.0f, 30.0f }, // snow.size
-    { 0x00030037u, 1.0f, 0.01f, 200.0f }, // snow.drift
-    { 0x00030030u, 0.0f, 0.1f, 120.0f }, // snow.gust
-    { 0x0000004Du, 0.65f, 0.0f, 1.0f }, // snow.tw
-    { 0x0011004Eu, 4.5f, 0.1f, 600.0f }, // snow.twCycle
-    { 0x0011004Fu, 1.6f, 0.05f, 3600.0f }, // drip.every
-    { 0x00130050u, 1.1f, 0.05f, 600.0f }, // drip.swell
-    { 0x00010051u, 1.0f, 0.02f, 50.0f }, // drip.gravity
-    { 0x00090052u, 4.0f, 1.0f, 100.0f }, // drip.trail
-    { 0x00000153u, 1.0f, 0.0f, 1.0f }, // drip.splash
-    { 0x00000154u, 0.0f, 0.0f, 1.0f }, // drip.cycle
-    { 0x00010055u, 0.55f, 0.005f, 1.0f }, // fire.spark
-    { 0x00010017u, 1.0f, 0.05f, 30.0f }, // fire.cool
-    { 0x00090044u, 3.0f, 1.0f, 200.0f }, // fire.zone
-    { 0x07000256u, 18.0f, 0.0f, 2.0f }, // fire.origin
-    { 0x00090057u, 8.0f, 1.0f, 64.0f }, // juggle.dots
-    { 0x00010058u, 5.0f, 0.05f, 100.0f }, // juggle.trailFade
-    { 0x0001002Du, 1.1f, 0.01f, 30.0f }, // ripple.rate
-    { 0x00010059u, 1.0f, 0.02f, 50.0f }, // ripple.ringSpeed
-    { 0x00110043u, 2.0f, 0.1f, 60.0f }, // ripple.life
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // snow.size
+    { 0x0003003Au, 1.0f, 0.01f, 200.0f }, // snow.drift
+    { 0x00030031u, 0.0f, 0.1f, 120.0f }, // snow.gust
+    { 0x0000005Au, 0.65f, 0.0f, 1.0f }, // snow.tw
+    { 0x0011005Bu, 4.5f, 0.1f, 600.0f }, // snow.twCycle
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // snow.sizeVar
+    { 0x0000005Cu, 0.0f, -20.0f, 20.0f }, // snow.wind
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // snow.peakVar
+    { 0x0011005Du, 1.6f, 0.05f, 3600.0f }, // drip.every
+    { 0x0013005Eu, 1.1f, 0.05f, 600.0f }, // drip.swell
+    { 0x0001005Fu, 1.0f, 0.02f, 50.0f }, // drip.gravity
+    { 0x00090060u, 4.0f, 1.0f, 100.0f }, // drip.trail
+    { 0x00000161u, 1.0f, 0.0f, 1.0f }, // drip.splash
+    { 0x00000162u, 0.0f, 0.0f, 1.0f }, // drip.cycle
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // drip.size
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // drip.sizeVar
+    { 0x00090063u, 3.0f, 1.0f, 30.0f }, // drip.splashSize
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // drip.flip
+    { 0x00010064u, 0.55f, 0.005f, 1.0f }, // fire.spark
+    { 0x00010065u, 1.0f, 0.05f, 30.0f }, // fire.cool
+    { 0x0009004Du, 3.0f, 1.0f, 200.0f }, // fire.zone
+    { 0x08000266u, 18.0f, 0.0f, 2.0f }, // fire.origin
+    { 0x09000267u, 22.0f, 0.0f, 2.0f }, // fire.colors
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // fire.flip
+    { 0x00090068u, 8.0f, 1.0f, 64.0f }, // juggle.dots
+    { 0x00010069u, 5.0f, 0.05f, 100.0f }, // juggle.trailFade
+    { 0x0001002Eu, 1.1f, 0.01f, 30.0f }, // ripple.rate
+    { 0x0001006Au, 1.0f, 0.02f, 50.0f }, // ripple.ringSpeed
+    { 0x0011004Cu, 2.0f, 0.1f, 60.0f }, // ripple.life
     { 0x00110010u, 3.0f, 0.1f, 3600.0f }, // dissolve.hold
-    { 0x0000015Au, 0.0f, 0.0f, 1.0f }, // dissolve.paintOver
-    { 0x00090049u, 3.0f, 1.0f, 30.0f }, // balls.count
-    { 0x0011005Bu, 4.0f, 0.5f, 120.0f }, // balls.dur
-    { 0x0001002Du, 2.5f, 0.02f, 50.0f }, // popcorn.rate
-    { 0x0001005Cu, 1.0f, 0.02f, 5.0f }, // popcorn.height
-    { 0x00010049u, 1.0f, 0.05f, 20.0f }, // fireflies.count
+    { 0x0000016Bu, 0.0f, 0.0f, 1.0f }, // dissolve.paintOver
+    { 0x00090054u, 3.0f, 1.0f, 30.0f }, // balls.count
+    { 0x0011006Cu, 4.0f, 0.5f, 120.0f }, // balls.dur
+    { 0x0001002Eu, 2.5f, 0.02f, 50.0f }, // popcorn.rate
+    { 0x0001006Du, 1.0f, 0.02f, 5.0f }, // popcorn.height
+    { 0x00010054u, 1.0f, 0.05f, 20.0f }, // fireflies.count
     { 0x0011000Fu, 0.5f, 0.02f, 600.0f }, // fireflies.rise
     { 0x00110011u, 1.7f, 0.02f, 600.0f }, // fireflies.fade
     { 0x00000015u, 0.45f, 0.0f, 1.0f }, // fireflies.peakVar
-    { 0x00030037u, 0.25f, 0.01f, 30.0f }, // fireflies.drift
-    { 0x00030037u, 1.0f, 0.01f, 50.0f }, // wander.drift
-    { 0x0001005Du, 1.0f, 0.05f, 20.0f }, // wander.stretch
-    { 0x0000005Eu, 1.0f, 0.0f, 1.0f }, // wander.scramble
-    { 0x0013005Fu, 0.18f, 0.01f, 30.0f }, // wander.smooth
-    { 0x00000060u, 0.5f, 0.0f, 1.0f }, // wander.restless
-    { 0x00150061u, 12.0f, 1.0f, 3600.0f }, // wander.swapEvery
-    { 0x0001002Du, 4.4f, 0.05f, 100.0f }, // embers.rate
-    { 0x00010006u, 1.0f, 0.02f, 50.0f }, // embers.speed
-    { 0x00110043u, 1.7f, 0.05f, 600.0f }, // embers.life
-    { 0x000B0062u, 8.0f, 1.0f, 100.0f }, // embers.bed
-    { 0x08000263u, 22.0f, 0.0f, 1.0f }, // embers.colors
-    { 0x00000164u, 0.0f, 0.0f, 1.0f }, // embers.reverse
-    { 0x0001002Du, 1.5f, 0.01f, 50.0f }, // rain.rate
-    { 0x00010051u, 1.0f, 0.02f, 50.0f }, // rain.gravity
-    { 0x00110052u, 0.18f, 0.01f, 30.0f }, // rain.trail
-    { 0x000B0065u, 3.0f, 1.0f, 100.0f }, // rain.pool
-    { 0x00110066u, 1.2f, 0.05f, 600.0f }, // rain.poolFade
-    { 0x00090067u, 4.0f, 1.0f, 30.0f }, // murmuration.flocks
-    { 0x00010041u, 1.0f, 0.05f, 20.0f }, // murmuration.size
-    { 0x00010006u, 1.0f, 0.02f, 50.0f }, // murmuration.speed
-    { 0x00030068u, 4.0f, 0.1f, 120.0f }, // murmuration.turn
-    { 0x0000007Bu, 0.5f, 0.0f, 1.0f }, // blends.soft
-    { 0x00010069u, 0.18f, 0.001f, 20.0f }, // glints.glintRate
-    { 0x0011006Au, 0.15f, 0.01f, 30.0f }, // glints.glintFade
-    { 0x0009006Bu, 1.0f, 1.0f, 30.0f }, // glints.glintSize
-    { 0x0900026Cu, 24.0f, 0.0f, 3.0f }, // glints.glintColor
-    { 0x0003006Du, 0.0f, 0.002f, 1.0f }, // glints.glintBurst
-    { 0x0009006Eu, 3.0f, 1.0f, 100.0f }, // glints.glintReach
-    { 0x0000006Fu, 0.5f, 0.0f, 1.0f }, // glints.glintReachVar
-    { 0x00130070u, 0.04f, 0.005f, 5.0f }, // glints.glintDelay
-    { 0x00000071u, 0.6f, 0.0f, 1.0f }, // glints.glintFalloff
-    { 0x02000272u, 9.0f, 0.0f, 3.0f }, // glints.glintSides
-    { 0x03000273u, 11.0f, 0.0f, 2.0f }, // glints.glintBurstColor
-    { 0x0011004Fu, 7.0f, 1.0f, 7200.0f }, // thunder.every
-    { 0x00080074u, 5.0f, 1.0f, 12.0f }, // thunder.flashes
-    { 0x00010035u, 0.65f, 0.01f, 1.0f }, // thunder.width
-    { 0x00010075u, 1.0f, 0.02f, 1.0f }, // thunder.power
-    { 0x0A000276u, 27.0f, 0.0f, 2.0f }, // thunder.tint
-    { 0x00030077u, 1.0f, 0.005f, 1.0f }, // bg.baseLevel
-    { 0x0B000278u, 29.0f, 0.0f, 3.0f }, // bg.bgMove
-    { 0x00010079u, 1.0f, 0.05f, 20.0f }, // bg.bgSpeed
-    { 0x0000007Au, 0.0f, 0.0f, 0.9f }, // bg.bgRoom
+    { 0x0003003Au, 0.25f, 0.01f, 30.0f }, // fireflies.drift
+    { 0x0000003Fu, 0.0f, 0.0f, 1.0f }, // fireflies.driftVar
+    { 0x0000006Eu, 0.0f, 0.0f, 1.0f }, // fireflies.heading
+    { 0x00130010u, 0.0f, 0.01f, 600.0f }, // fireflies.hold
+    { 0x00010014u, 1.0f, 0.3f, 6.0f }, // fireflies.fadeCurve
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // fireflies.size
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // fireflies.sizeVar
+    { 0x0000006Fu, 0.6f, 0.0f, 1.0f }, // fireflies.soft
+    { 0x00000117u, 0.0f, 0.0f, 1.0f }, // fireflies.fixed
+    { 0x0003003Au, 1.0f, 0.01f, 50.0f }, // wander.drift
+    { 0x00010070u, 1.0f, 0.05f, 20.0f }, // wander.stretch
+    { 0x00000071u, 0.1f, 0.0f, 1.0f }, // wander.scramble
+    { 0x00000041u, 1.0f, 0.0f, 1.0f }, // wander.blend
+    { 0x00130072u, 0.18f, 0.01f, 30.0f }, // wander.smooth
+    { 0x00000073u, 0.5f, 0.0f, 1.0f }, // wander.restless
+    { 0x00150074u, 12.0f, 1.0f, 3600.0f }, // wander.swapEvery
+    { 0x00020075u, 0.0f, 0.01f, 1.0f }, // wander.start
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // wander.flip
+    { 0x0001002Eu, 4.4f, 0.05f, 100.0f }, // embers.rate
+    { 0x00010004u, 1.0f, 0.02f, 50.0f }, // embers.speed
+    { 0x0011004Cu, 1.7f, 0.05f, 600.0f }, // embers.life
+    { 0x00090032u, 1.0f, 1.0f, 20.0f }, // embers.size
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // embers.sizeVar
+    { 0x000F0076u, 8.0f, 1.0f, 100.0f }, // embers.bed
+    { 0x00020077u, 0.0f, 0.05f, 1.0f }, // embers.reach
+    { 0x0A000267u, 23.0f, 0.0f, 1.0f }, // embers.colors
+    { 0x00000178u, 0.0f, 0.0f, 1.0f }, // embers.reverse
+    { 0x0001002Eu, 1.5f, 0.01f, 50.0f }, // rain.rate
+    { 0x0001005Fu, 1.0f, 0.02f, 50.0f }, // rain.gravity
+    { 0x00110060u, 0.18f, 0.01f, 30.0f }, // rain.trail
+    { 0x000B0079u, 3.0f, 1.0f, 100.0f }, // rain.pool
+    { 0x0011007Au, 1.2f, 0.05f, 600.0f }, // rain.poolFade
+    { 0x00090032u, 1.0f, 1.0f, 30.0f }, // rain.size
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // rain.sizeVar
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // rain.peakVar
+    { 0x00000126u, 0.0f, 0.0f, 1.0f }, // rain.flip
+    { 0x0009007Bu, 4.0f, 1.0f, 30.0f }, // murmuration.flocks
+    { 0x00010032u, 1.0f, 0.05f, 20.0f }, // murmuration.size
+    { 0x00010004u, 1.0f, 0.02f, 50.0f }, // murmuration.speed
+    { 0x0003007Cu, 4.0f, 0.1f, 120.0f }, // murmuration.turn
+    { 0x0000002Bu, 1.0f, 0.0f, 1.0f }, // murmuration.edge
+    { 0x00000033u, 0.0f, 0.0f, 1.0f }, // murmuration.sizeVar
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // murmuration.peakVar
+    { 0x00000041u, 1.0f, 0.0f, 1.0f }, // gradient.blend
+    { 0x000D00ADu, 25.0f, 2.0f, 99.0f }, // gradient.sizePct
+    { 0x00000075u, 0.0f, 0.0f, 1.0f }, // gradient.start
+    { 0x00030004u, 0.0f, 0.02f, 500.0f }, // gradient.speed
+    { 0x0B000205u, 4.0f, 0.0f, 1.0f }, // gradient.dir
+    { 0x00000041u, 1.0f, 0.0f, 1.0f }, // static.blend
+    { 0x0000006Fu, 0.5f, 0.0f, 1.0f }, // blends.soft
+    { 0x00000041u, 1.0f, 0.0f, 1.0f }, // blends.blend
+    { 0x00020075u, 0.0f, 0.01f, 1.0f }, // blends.start
+    { 0x0000003Bu, 1.0f, 0.0f, 1.0f }, // blends.ripple
+    { 0x0009008Fu, 16.0f, 4.0f, 120.0f }, // blends.rwidth
+    { 0x00000090u, 0.0f, 0.0f, 1.0f }, // blends.rmove
+    { 0x0000006Fu, 0.5f, 0.0f, 1.0f }, // wblends.soft
+    { 0x00000041u, 1.0f, 0.0f, 1.0f }, // wblends.blend
+    { 0x00020075u, 0.0f, 0.01f, 1.0f }, // wblends.start
+    { 0x0000003Bu, 1.0f, 0.0f, 1.0f }, // wblends.ripple
+    { 0x0009008Fu, 16.0f, 4.0f, 120.0f }, // wblends.rwidth
+    { 0x00000090u, 0.0f, 0.0f, 1.0f }, // wblends.rmove
+    { 0x000000AEu, 0.0f, 0.0f, 1.0f }, // wblends.pace
+    { 0x000000AFu, 0.0f, 0.0f, 1.0f }, // wblends.regions
+    { 0x000000B0u, 0.0f, 0.0f, 1.0f }, // wblends.breathe
+    { 0x00000070u, 0.0f, 0.0f, 1.0f }, // wblends.stretch
+    { 0x000000B1u, 0.0f, 0.0f, 1.0f }, // wblends.slide
+    { 0x000000B2u, 0.0f, 0.0f, 1.0f }, // wblends.uneven
+    { 0x0001002Eu, 15.0f, 0.2f, 240.0f }, // bloom.rate
+    { 0x00000095u, 1.0f, 0.0f, 1.0f }, // bloom.place
+    { 0x0C000296u, 37.0f, 0.0f, 2.0f }, // bloom.pick
+    { 0x00030032u, 0.0f, 1.0f, 400.0f }, // bloom.size
+    { 0x00000033u, 0.5f, 0.0f, 1.0f }, // bloom.sizeVar
+    { 0x00110097u, 1.2f, 0.05f, 60.0f }, // bloom.grow
+    { 0x0D000298u, 3.0f, 0.0f, 3.0f }, // bloom.growShape
+    { 0x00000099u, 0.6f, 0.0f, 3.0f }, // bloom.push
+    { 0x00130010u, 7.2f, 0.05f, 600.0f }, // bloom.hold
+    { 0x0000004Fu, 0.0f, 0.0f, 1.0f }, // bloom.flash
+    { 0x00090054u, 12.0f, 2.0f, 150.0f }, // bloom.count
+    { 0x0013004Cu, 0.0f, 0.5f, 3600.0f }, // bloom.life
+    { 0x0011009Au, 1.2f, 0.05f, 60.0f }, // bloom.shrink
+    { 0x0003009Bu, 1.0f, 0.02f, 20.0f }, // bloom.flow
+    { 0x00000049u, 0.0f, 0.0f, 1.0f }, // bloom.speedVar
+    { 0x0000009Cu, 0.5f, 0.0f, 1.0f }, // bloom.wander
+    { 0x0003007Cu, 4.0f, 0.1f, 120.0f }, // bloom.turn
+    { 0x0000009Du, 0.0f, 0.0f, 1.0f }, // bloom.together
+    { 0x0E00029Eu, 8.0f, 0.0f, 1.0f }, // bloom.ends
+    { 0x0F00029Fu, 41.0f, 0.0f, 1.0f }, // bloom.overlap
+    { 0x0003002Bu, 4.5f, 0.2f, 40.0f }, // bloom.edge
+    { 0x000000A0u, 0.0f, 0.0f, 1.0f }, // bloom.edgeVar
+    { 0x00000055u, 0.0f, 0.0f, 1.0f }, // bloom.gap
+    { 0x000A00A1u, 3.0f, 2.0f, 20.0f }, // bloom.minRun
+    { 0x00000015u, 0.0f, 0.0f, 1.0f }, // bloom.peakVar
+    { 0x00000048u, 0.0f, 0.0f, 1.0f }, // bloom.sparkle
+    { 0x0003002Eu, 8.0f, 0.2f, 240.0f }, // rblends.rate
+    { 0x00000095u, 1.0f, 0.0f, 1.0f }, // rblends.place
+    { 0x10000296u, 37.0f, 0.0f, 2.0f }, // rblends.pick
+    { 0x110002A5u, 21.0f, 0.0f, 1.0f }, // rblends.send
+    { 0x000500A6u, 8.0f, 0.5f, 500.0f }, // rblends.spread
+    { 0x00000049u, 0.0f, 0.0f, 1.0f }, // rblends.speedVar
+    { 0x00050077u, 1000000000.0f, 2.0f, 500.0f }, // rblends.reach
+    { 0x000000A7u, 0.0f, 0.0f, 1.0f }, // rblends.reachVar
+    { 0x120002A8u, 0.0f, 0.0f, 1.0f }, // rblends.ease
+    { 0x00050038u, 1000000000.0f, 1.0f, 300.0f }, // rblends.width
+    { 0x000A00A1u, 3.0f, 2.0f, 20.0f }, // rblends.minRun
+    { 0x000200A9u, 3.0f, 0.0f, 40.0f }, // rblends.front
+    { 0x0015004Cu, 1000000000.0f, 0.5f, 3600.0f }, // rblends.life
+    { 0x00110011u, 1.5f, 0.05f, 60.0f }, // rblends.fade
+    { 0x0003009Bu, 1.0f, 0.02f, 20.0f }, // rblends.flow
+    { 0x130002AAu, 45.0f, 0.0f, 1.0f }, // rblends.way
+    { 0x000100ABu, 85.0f, 5.0f, 500.0f }, // rblends.len
+    { 0x00000010u, 0.0f, 0.0f, 1.0f }, // rblends.hold
+    { 0x140002ACu, 46.0f, 0.0f, 2.0f }, // rblends.under
+    { 0x0000006Fu, 0.5f, 0.0f, 1.0f }, // rblends.soft
+    { 0x150002A2u, 48.0f, 0.0f, 8.0f }, // picture.pattern
+    { 0x16000267u, 13.0f, 0.0f, 1.0f }, // picture.colors
+    { 0x00010032u, 1.0f, 0.25f, 4.0f }, // picture.size
+    { 0x000800A3u, 0.0f, -60.0f, 60.0f }, // picture.tilt
+    { 0x0000006Fu, 0.0f, 0.0f, 6.0f }, // picture.soft
+    { 0x000800A1u, 2.0f, 1.0f, 8.0f }, // picture.minRun
+    { 0x0001002Eu, 48.0f, 1.0f, 240.0f }, // picture.rate
+    { 0x000000A4u, 18.0f, 0.0f, 60.0f }, // picture.stars
+    { 0x0011006Cu, 30.0f, 5.0f, 300.0f }, // picture.dur
+    { 0x0001007Du, 0.18f, 0.001f, 20.0f }, // glints.glintRate
+    { 0x0011007Eu, 0.15f, 0.01f, 30.0f }, // glints.glintFade
+    { 0x0009007Fu, 1.0f, 1.0f, 30.0f }, // glints.glintSize
+    { 0x17000280u, 25.0f, 0.0f, 3.0f }, // glints.glintColor
+    { 0x00030081u, 0.0f, 0.002f, 1.0f }, // glints.glintBurst
+    { 0x00090082u, 3.0f, 1.0f, 100.0f }, // glints.glintReach
+    { 0x00000083u, 0.5f, 0.0f, 1.0f }, // glints.glintReachVar
+    { 0x00130084u, 0.04f, 0.005f, 5.0f }, // glints.glintDelay
+    { 0x00000085u, 0.6f, 0.0f, 1.0f }, // glints.glintFalloff
+    { 0x03000286u, 9.0f, 0.0f, 3.0f }, // glints.glintSides
+    { 0x04000287u, 11.0f, 0.0f, 2.0f }, // glints.glintBurstColor
+    { 0x0011005Du, 7.0f, 1.0f, 7200.0f }, // thunder.every
+    { 0x00080088u, 5.0f, 1.0f, 12.0f }, // thunder.flashes
+    { 0x00010038u, 0.65f, 0.01f, 1.0f }, // thunder.width
+    { 0x00010089u, 1.0f, 0.02f, 1.0f }, // thunder.power
+    { 0x1800028Au, 28.0f, 0.0f, 2.0f }, // thunder.tint
+    { 0x0003008Bu, 1.0f, 0.005f, 1.0f }, // bg.baseLevel
+    { 0x1900028Cu, 30.0f, 0.0f, 3.0f }, // bg.bgMove
+    { 0x0001008Du, 1.0f, 0.05f, 20.0f }, // bg.bgSpeed
+    { 0x0000008Eu, 0.0f, 0.0f, 0.9f }, // bg.bgRoom
 };
 static const uint32_t FX_ROWS[FX_COUNT + 1] STRAND_FLASH = {
-    0, 6, 14, 23, 31, 52, 56, 61, 69, 78, 86, 92,
-    96, 102, 108, 114, 118, 120, 123, 125, 127, 129, 134, 140,
-    146, 151, 155, 155, 155, 155, 155, 156,
+    0, 12, 20, 32, 43, 64, 74, 83, 93, 106, 117, 124,
+    131, 141, 150, 160, 166, 168, 171, 173, 175, 177, 190, 199,
+    208, 217, 224, 224, 224, 229, 230, 236, 248, 274, 294, 303,
 };
 static const uint32_t OVER_ROWS[OVER_COUNT + 1] STRAND_FLASH = {
-    156, 156, 167, 172,
+    303, 303, 314, 319,
 };
-static const uint32_t BG_ROWS[2] STRAND_FLASH = { 172, 176 };
-static const uint32_t BASE_ROW = 172;
+static const uint32_t BG_ROWS[2] STRAND_FLASH = { 319, 323 };
+static const uint32_t BASE_ROW = 319;
 // Select option lists: the options of list k are OPT_LIST[OPT_LIST_BEGIN[k] .. OPT_LIST_BEGIN[k + 1]).
-static const uint32_t OPT_LIST[44] STRAND_FLASH = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4,
-    5, 11, 12, 13, 4, 5, 9, 14, 15, 16, 17, 6,
-    18, 19, 6, 20, 18, 21, 6, 22, 23, 24, 25, 23,
-    26, 27, 25, 28, 29, 30, 31, 32,
+static const uint32_t OPT_LIST[87] STRAND_FLASH = {
+    34, 35, 10, 36, 4, 5, 6, 7, 8, 0, 1, 2,
+    3, 9, 10, 4, 5, 11, 12, 13, 4, 5, 9, 14,
+    15, 16, 17, 6, 18, 19, 6, 20, 18, 21, 6, 22,
+    23, 24, 23, 24, 4, 5, 37, 38, 39, 3, 0, 1,
+    2, 8, 40, 41, 42, 37, 39, 38, 21, 43, 0, 44,
+    45, 7, 46, 47, 15, 48, 49, 50, 51, 52, 53, 54,
+    55, 56, 13, 57, 25, 26, 24, 27, 28, 26, 29, 30,
+    31, 32, 33,
 };
-static const uint32_t OPT_LIST_BEGIN[13] STRAND_FLASH = {
-    0, 4, 9, 13, 16, 19, 24, 28, 31, 33, 37, 40,
-    44,
+static const uint32_t OPT_LIST_BEGIN[27] STRAND_FLASH = {
+    0, 4, 9, 13, 17, 20, 23, 28, 32, 35, 38, 40,
+    42, 45, 49, 51, 53, 56, 58, 60, 62, 65, 74, 76,
+    80, 83, 87,
+};
+// Picture's own colors (fx.js PIC_OWN, Colors "own"): pattern PIC_OWN_OPT[k] plays in the colors
+// PIC_OWN_RGB[PIC_OWN_BEGIN[k] .. PIC_OWN_BEGIN[k + 1]), 0xRRGGBB like hex colors.
+static const uint32_t PIC_OWN_OPT[PIC_OWN_COUNT] STRAND_FLASH = {
+    OPT_camo, OPT_digicamo, OPT_agate, OPT_glass, OPT_leopard, OPT_tartan, OPT_tiedye, OPT_meteors,
+};
+static const uint32_t PIC_OWN_BEGIN[PIC_OWN_COUNT + 1] STRAND_FLASH = {
+    0, 4, 8, 12, 18, 21, 25, 30, 33,
+};
+static const uint32_t PIC_OWN_RGB[33] STRAND_FLASH = {
+    0x0A3A12u, 0x00FF3Cu, 0xFF1100u, 0xFDF5FFu, 0x1B2A4Au, 0x3D7DFFu, 0xBFE6FFu, 0xFFFFFFu,
+    0x3A0CA3u, 0xF72585u, 0xFF9E00u, 0xFFD166u, 0xC1121Fu, 0x1D4ED8u, 0x059669u, 0xF59E0Bu,
+    0x7C3AEDu, 0xEC4899u, 0xFFB000u, 0xE8590Cu, 0x2A1005u, 0xB30000u, 0x0B3D1Au, 0xFFD23Fu,
+    0xFDF5FFu, 0xFF006Eu, 0xFB5607u, 0xFFBE0Bu, 0x3A86FFu, 0x8338ECu, 0xFFFFFFu, 0xBFE6FFu,
+    0xFFD98Au,
 };
 // Value of a key the active effect, overlay and background don't define (fx.js `o.key ?? x`; otherwise 0, like undefined).
 static const float FALLBACK[K_COUNT] STRAND_FLASH = {
@@ -500,7 +766,10 @@ static const float FALLBACK[K_COUNT] STRAND_FLASH = {
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-    0.0f, 0.0f, 0.0f, 0.0f, 0.7f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.7f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -510,7 +779,11 @@ static const float FALLBACK[K_COUNT] STRAND_FLASH = {
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-    0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f,
 };
 #endif // STRAND_SPEC_TABLES
 
@@ -520,35 +793,46 @@ static const char* const FX_NAME[FX_COUNT] = {
     "spread", "chase", "breathe", "heartbeat", "twinkle", "aurora", "wicks", "candles",
     "trail", "burst", "procession", "wipe", "eyes", "snow", "drip", "fire",
     "juggle", "ripple", "dissolve", "balls", "popcorn", "fireflies", "wander", "embers",
-    "rain", "murmuration", "none", "solid", "gradient", "static", "blends",
+    "rain", "murmuration", "none", "solid", "gradient", "static", "blends", "wblends",
+    "bloom", "rblends", "picture",
 };
 static const char* const OVER_NAME[OVER_COUNT] = {
     "", "glints", "thunder",
 };
 static const char* const KEY_NAME[K_COUNT] = {
-    "fadeLen", "darkGap", "fadeShape", "blocks", "shimmer", "shimmerCycle", "speed", "dir",
-    "steps", "flipEvery", "bounceLen", "density", "random", "stepSet", "timing", "rise",
-    "hold", "fade", "wait", "durVar", "fadeCurve", "peakVar", "rest", "cool",
-    "fixed", "burst", "burstReach", "burstReachVar", "burstDelay", "burstFalloff", "burstSides", "burstColor",
-    "period", "holdTop", "holdBottom", "depth", "shape", "waves", "second", "gap2",
-    "sharp", "style", "edge", "shuffle", "flicker", "rate", "redden", "calm",
-    "gust", "night", "nightLen", "helper", "span", "width", "scale", "drift",
-    "ripple", "contrast", "heads", "headSize", "headSpread", "bounce", "whiteHead", "tail",
-    "sparkle", "size", "frags", "life", "zone", "crackle", "flash", "twoColor",
-    "pause", "count", "gap", "blinkEvery", "fadeIn", "tw", "twCycle", "every",
-    "swell", "gravity", "trail", "splash", "cycle", "spark", "origin", "dots",
-    "trailFade", "ringSpeed", "paintOver", "dur", "height", "stretch", "scramble", "smooth",
-    "restless", "swapEvery", "bed", "colors", "reverse", "pool", "poolFade", "flocks",
-    "turn", "glintRate", "glintFade", "glintSize", "glintColor", "glintBurst", "glintReach", "glintReachVar",
-    "glintDelay", "glintFalloff", "glintSides", "glintBurstColor", "flashes", "power", "tint", "baseLevel",
-    "bgMove", "bgSpeed", "bgRoom", "soft",
+    "fadeLen", "darkGap", "fadeShape", "blocks", "speed", "dir", "steps", "flipEvery",
+    "bounceLen", "shimmer", "shimmerCycle", "density", "random", "stepSet", "timing", "rise",
+    "hold", "fade", "wait", "durVar", "fadeCurve", "peakVar", "rest", "fixed",
+    "burst", "burstReach", "burstReachVar", "burstDelay", "burstFalloff", "burstSides", "burstColor", "period",
+    "holdTop", "holdBottom", "depth", "shape", "waves", "outOfStep", "flip", "second",
+    "gap2", "sharp", "style", "edge", "shuffle", "flicker", "rate", "redden",
+    "calm", "gust", "size", "sizeVar", "night", "nightLen", "helper", "span",
+    "width", "scale", "drift", "ripple", "contrast", "crest", "wobble", "driftVar",
+    "chaos", "blend", "heads", "headSize", "headSpread", "bounce", "whiteHead", "tail",
+    "sparkle", "speedVar", "keep", "frags", "life", "zone", "crackle", "flash",
+    "twoColor", "flashSize", "pause", "clear", "count", "gap", "blinkEvery", "fadeIn",
+    "fadeOut", "blinkLen", "tw", "twCycle", "wind", "every", "swell", "gravity",
+    "trail", "splash", "cycle", "splashSize", "spark", "cool", "origin", "colors",
+    "dots", "trailFade", "ringSpeed", "paintOver", "dur", "height", "heading", "soft",
+    "stretch", "scramble", "smooth", "restless", "swapEvery", "start", "bed", "reach",
+    "reverse", "pool", "poolFade", "flocks", "turn", "glintRate", "glintFade", "glintSize",
+    "glintColor", "glintBurst", "glintReach", "glintReachVar", "glintDelay", "glintFalloff", "glintSides", "glintBurstColor",
+    "flashes", "power", "tint", "baseLevel", "bgMove", "bgSpeed", "bgRoom", "rwidth",
+    "rmove", "run", "layout", "shift", "marquee", "place", "pick", "grow",
+    "growShape", "push", "shrink", "flow", "wander", "together", "ends", "overlap",
+    "edgeVar", "minRun", "pattern", "tilt", "stars", "send", "spread", "reachVar",
+    "ease", "front", "way", "len", "under", "sizePct", "pace", "regions",
+    "breathe", "slide", "uneven",
 };
 static const char* const OPT_NAME[OPT_COUNT] = {
     "even", "smooth", "late", "early", "fwd", "rev", "center", "in",
     "bounce", "both", "random", "blend", "same", "own", "cross", "dark",
-    "cut", "wipe", "ends", "oneway", "stack", "one", "fire", "palette",
-    "item", "white", "gold", "blue", "violet", "still", "drift", "breathe",
-    "aurora",
+    "cut", "wipe", "ends", "oneway", "stack", "one", "auto", "fire",
+    "palette", "item", "white", "gold", "blue", "violet", "still", "drift",
+    "breathe", "aurora", "repeat", "mirror", "blocks", "diff", "any", "next",
+    "wrap", "top", "mix", "all", "slow", "out", "color", "blends",
+    "camo", "digicamo", "agate", "glass", "leopard", "tartan", "tiedye", "meteors",
+    "photo", "mine",
 };
 #endif // STRAND_SPEC_NAMES
 

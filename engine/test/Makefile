@@ -8,7 +8,7 @@
 CXX ?= clang++
 ENGINE_FLAGS = -std=c++17 -O2 -Wall -Wextra -Wshadow -Wdouble-promotion -Wfloat-conversion -fno-exceptions -fno-rtti
 TEST_FLAGS = -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti
-SRC = ../strand_engine.cpp ../strand_engine.h ../strand_spec.h
+SRC = ../strand_engine.cpp ../strand_engine.h ../strand_spec.h $(wildcard ../strand_fx_*.inc)
 FXJS = ../../../design/review/fx.js
 XTENSA ?= $(HOME)/.platformio-arm/packages/toolchain-xtensa/bin/xtensa-lx106-elf-g++
 
@@ -30,7 +30,7 @@ bench: build/bench build/bench_ops
 spec:
 	node ../../../design/review/tools/gen-spec-cpp.js
 
-build/golden.txt: golden.js $(FXJS) | build
+build/golden.txt: golden.js $(wildcard golden_*.js) $(FXJS) | build
 	node golden.js > $@
 
 build/engine.o: $(SRC) | build

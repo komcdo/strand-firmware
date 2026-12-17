@@ -41,6 +41,24 @@ enum : uint8_t { COLOR_FLICKER = 1, COLOR_OFF = 2 };
 // "FF8000*0.5!" or "off". Output is linear light (hex / 255) ^ 2.2 times the dim level.
 bool parseColor(const char* s, Color& out, uint8_t& flags);
 
+// Your own pictures (Picture's pattern "photo"): where the engine reads them from. The controller keeps
+// each in its file system as /pic-<id>.rgb (id: 8 lowercase hex digits):
+//   "SPC1", the width and height as uint16 little-endian, then height rows of width x 3 bytes, RGB as
+//   sRGB like hex colors, the top row first (PIC_HEADER + w * h * 3 bytes in all).
+// The engine never loads a whole picture: it keeps the file open (one handle a layer that plays one) and
+// reads just the two rows it blends, as the picture moves on to them (2 x w x 3 bytes, w <= 300).
+struct PicFiles {
+    // Opens the picture with this id for reading: a handle (not null) and the file's size in bytes, or null when there is none.
+    void* (*open)(const char* id, uint32_t* size);
+    // Reads len bytes at byte pos of the file into buf. False when they could not all be read.
+    bool (*read)(void* file, uint32_t pos, uint8_t* buf, uint32_t len);
+    void (*close)(void* file);
+};
+static const uint32_t PIC_HEADER = 8;
+// Where every engine reads pictures from; null (the start) for nowhere, and photo looks play dark. Set it
+// before configuring looks; engines that have a picture open keep the functions they opened it with.
+void setPicFiles(const PicFiles* files);
+
 // One look, as the review page stores it:
 // {"fx":"twinkle","over":"","C":["FF3500"],"seq":[["FF0000",4],["off",1]],"bg":["0A1A40","102040"],"o":{...}}
 // ("base":"0A1A40", the one background color older looks have, still works: it is bg with one color.)
@@ -58,6 +76,7 @@ struct Config {
     float w[STRAND_MAX_COLORS];       uint8_t nW;                                   // "o.w" (palette color weights)
     float pos[STRAND_MAX_COLORS];     uint8_t nPos;                                 // "pos" (palette color positions: static, blends)
     float speed;                                                                    // "speed": the look's own speed (1 when missing)
+    char img[9]; uint16_t imgW, imgH;                                               // "img": Picture's own picture (id "" when none)
 
     Config() { clear(); }
     void clear(); // fx "none", no overlay, nothing set
@@ -89,6 +108,10 @@ struct Config {
     // "speed": how fast the look's clock runs. The caller still multiplies t and dt by it (Stack does);
     // the engine reads it only for blends, whose softness is in real time. Anything not above 0 is 1.
     void setSpeed(float s) { speed = s > 0.0f ? s : 1.0f; }
+    // "img": {"id": "0a1b2c3d", "w": 40, "h": 120}, the look's own picture for Picture's pattern "photo"
+    // (its pixels are in the file /pic-<id>.rgb, see PicFiles). False (and no picture) unless the id is 8
+    // lowercase hex digits and 1 <= w <= spec::PHOTO_W_MAX, 1 <= h <= spec::PHOTO_H_MAX.
+    bool setImage(const char* id, int32_t w, int32_t h);
 
     // By id (spec::K_*), for code that already knows the key.
     void set(uint8_t key, float v);
@@ -146,6 +169,7 @@ private:
     void fxBreathe(float t, Color* v);
     void fxHeartbeat(float t, Color* v);
     void fxTwinkle(float t, Color* v);
+    void twinkle(float t, Color* v, int n);
     void fxAurora(float t, Color* v);
     void fxWicks(float t, float dt, Color* v);
     void fxCandles(float t, float dt, Color* v);
@@ -169,7 +193,26 @@ private:
     void fxMurmuration(float dt, Color* v);
     void fxSolid(Color* v);
     void fxImage(Color* v);
-    void fxBlends(float dt, Color* v);
+    void fxGradient(float dt, Color* v);
+    void fxBlends(float t, float dt, Color* v);
+    // effects in files of their own (strand_fx_*.inc); the newer ones keep their state in xs_, <name>Bytes() long
+    void fxBloom(float t, float dt, Color* v);
+    void fxRblends(float t, float dt, Color* v);
+    void fxPicture(float t, float dt, Color* v);
+    void fxWblends(float t, float dt, Color* v);
+    size_t bloomBytes() const;
+    size_t rblendsBytes() const;
+    size_t pictureBytes(const Config& cfg) const;
+    void photoInit(const Config& cfg);
+    void photoOpen();
+    void photoClose();
+    bool photoRow(uint8_t slot, int32_t row);
+    void fxPhoto(float t, Color* v);
+    size_t wblendsBytes() const;
+    size_t trailBytes() const;
+    size_t eyesBytes() const;
+    size_t wanderBytes() const;
+    void wblendsEntry(uint32_t i, float r, float g, float b);
     void overGlints(float t, float dt, Color* v);
     void overThunder(float t, Color* v);
     void background(float t, Color* v);
@@ -196,9 +239,11 @@ private:
     // the single per-configure allocation, carved into the pointers below
     uint8_t* mem_; size_t memBytes_, memUsed_, lookBytes_;
 
-    // pattern (o.pat), or the blocks groups for spread
+    // pattern (o.pat: chase, breathe, heartbeat); for spread, its groups' colors and flags (nGroups_ of them)
     Color* pat_; uint8_t* patFlags_; uint16_t patLen_, patStored_; bool patFlicker_;
-    void* groups_; uint8_t nGroups_;
+    uint8_t nGroups_;
+    // spread's runs (fx.js patRuns): where each starts in the repeat (runL_ lights) and its group (255: dark)
+    uint32_t* runA_; uint8_t* runG_; uint16_t nRuns_; uint32_t runL_;
 
     // flame (wicks, candles, flickering spread colors)
     float* fv_; uint16_t* ft_; float* fn_; float gm_, gt_; bool hasGt_;
@@ -227,7 +272,7 @@ private:
     Firefly* ff_;
 
     // wander
-    float* wo_; uint16_t* wb_; Color* wCur_; uint8_t* wTo_; float* wWw_; float wShF_, wWr_, wAcc_; uint8_t wShI_; bool wInit_, w0_;
+    float wShF_; uint8_t wShI_; bool wInit_, w0_;
 
     // embers (sparks) and murmuration (flocks)
     Mote* motes_; uint16_t nMotes_, capMotes_; bool motesInit_;
@@ -251,6 +296,10 @@ private:
     // simple effects. img_: gradient and static keep each light's color, blends the palette table's 256,
     // as screen bytes (3 each). bl_: blends' eased colors, screen values * 256 (its shift is wander's wSh*_).
     uint8_t* img_; uint16_t* bl_; float spd_;
+    float gx_; // gradient: how far it has slid, within one pass
+
+    // the newer effects' state (bloom, rblends, picture, wblends): one block, laid out by the effect
+    uint8_t* xs_;
 };
 
 // A range of lights, first..last, 0-based and inclusive ([121, 121] is one light). Either order.
@@ -283,6 +332,9 @@ struct Range { int32_t first, last; };
 //            bottom layer whose lights are one run): a plain look, or small layers over a big one
 //   compact  the frame as 16-bit floats, 6 bytes a light (finer than the lights' own 8 bits at every
 //            level), and a scratch as long as the longest layer: big layers over each other
+// except when only one layer has an effect (the others are solid colors) and it does not draw straight
+// into the frame: then there is no frame, only that layer's scratch, and each light is laid together
+// from it and the solid layers as it is read (the same light, bit for bit, as a plain frame holds).
 // With render() into the caller's buffer it is the plain scratch alone.
 class Stack {
 public:
@@ -290,9 +342,10 @@ public:
     ~Stack();
     // Starts a new stack for n lights and frees the old one. budget is the most heap (bytes, as
     // stateBytes() counts it: layers and frame) the stack may take, 0 for no limit. The bottom layer
-    // is always tried, whatever the budget (a plain look always was). callerFrame: the frames will
-    // go to the caller's buffer with render(), so no frame memory is counted (only the scratch).
-    void begin(uint16_t n, size_t budget = 0, bool callerFrame = false);
+    // is held to bottomBudget instead (0: it is always tried, whatever the budget, as a plain look
+    // always was); one that passes it is left out, and so is every layer above it. callerFrame: the
+    // frames will go to the caller's buffer with render(), so no frame memory is counted (only the scratch).
+    void begin(uint16_t n, size_t budget = 0, bool callerFrame = false, size_t bottomBudget = 0);
     // The next layer up. at/nAt: the lights it covers (nAt 0 = every light; only the first
     // spec::AT_MAX are read; they are clamped to the strand, merged and sorted; ranges that all miss
     // the strand leave a layer that covers nothing). lvl: its brightness, 0..1 (NaN = 1). Its speed is cfg.speed.
@@ -331,7 +384,8 @@ private:
     void release();
     void freeFrame();
     bool take(bool own);
-    void plan(bool own, uint16_t& scratchN, bool& compact) const;
+    void plan(bool own, uint16_t& scratchN, bool& compact, bool& lazy) const;
+    Color lazyLight(uint32_t i) const;
     void advance(float dt, float* t, float* d);
     void drawPlain(const float* t, const float* dt, Color* out);
     struct Layer {
@@ -348,10 +402,10 @@ private:
     Color* own_;                          // the stack's frame, plain
     uint16_t* acc_;                       // the stack's frame, compact: 3 half floats a light
     uint16_t scratchN_;
-    size_t budget_;
+    size_t budget_, bottom_;
     uint16_t n_;
     uint8_t nL_, asked_;
-    uint8_t mode_;                        // frame memory taken: 0 none, 1 for render() (scratch), 2 plain, 3 compact
+    uint8_t mode_;                        // frame memory taken: 0 none, 1 for render() (scratch), 2 plain, 3 compact, 4 lazy (scratch only)
     bool stopped_, callerFrame_;
 };
 

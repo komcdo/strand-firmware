@@ -16,9 +16,10 @@
 //  * Some state is stored compactly: trail colors and glint levels as uint16 with dithered
 //    rounding (so slow fades still reach zero), flame targets as uint16.
 //  * Fireflies keep each light's peak as the 24-bit random number it came from (recomputed exactly
-//    when needed), so a firefly is 12 bytes. Embers keep no per-light heat: the heat map is rebuilt
-//    each frame from the bed and the sparks (exactly what fx.js's last 1/20 s step wrote), in the
-//    output buffer. Wander's smoothed colors and rain's streaks are uint16 with dithered rounding.
+//    when needed), so a firefly is 12 bytes (16 with Travel variety on: its pace as a float). Embers keep
+//    no per-light heat: the heat map is rebuilt each frame from the bed and the sparks (exactly what
+//    fx.js's last 1/20 s step wrote), in the output buffer. Wander's smoothed colors and rain's streaks
+//    are uint16 with dithered rounding.
 //  * Murmuration visits only the lights within reach of each flock (where a > 1e-4), flock by flock,
 //    so every light still gets its flocks added in fx.js's order.
 //  * Palette color weights (fx.js o.cw) are set up only when uneven, exactly as fx.js decides that, so
@@ -43,6 +44,16 @@
 //  * Stack (fx.js renderLayers) renders each layer with its own Engine for the lights it covers and
 //    puts it over the output. A bottom layer whose lights are one run renders straight into the
 //    output; a solid color with no overlay needs no Engine at all.
+//  * The settings that only change a look when set (Length/Speed variety, Out of step,
+//    Crest shape, Fade tail) do their per-light math in out-of-line helpers, so the default paths'
+//    loops are what they were. "Run from the other end" (o.flip) reverses the engine's own lights after
+//    the effect, so in a stack it works on each layer's lights. Random values drawn for these
+//    settings are kept as their 24 random bits (in a firework's or a raindrop's spare bits), or, for
+//    eyes, in a list after the eyes that exists only when Brightness variety is on.
+//  * Size variety (fx.js sizeOf) draws its share where fx.js does, only when it is on. Eyes, drops,
+//    sparks and raindrops keep the whole-light size it gives (a byte in an eye's or a drop's padding,
+//    a byte a spark after the sparks' list, 5 bits of a raindrop's r); fireflies keep the share itself,
+//    in their peak's bits (see fxFireflies). Wicks, comets and flocks take it from a hash, as fx.js does.
 #define STRAND_SPEC_TABLES
 #include "strand_engine.h"
 #include <string.h>
@@ -117,7 +128,6 @@ STRAND_HOT inline uint8_t quadwave8(uint32_t x) {
 }
 // wander, embers and murmuration run their random walks in fixed 1/20 s steps
 const float WALK_STEP = 0.05f;
-const float WALK_D = 0.833333333f; // fx.js d = step / .06
 const float PI_F = 3.14159265f, TWO_PI_F = 6.28318531f;
 
 // ---------------------------------------------------------------- float helpers
@@ -178,7 +188,7 @@ STRAND_HOT inline F fpowc(F x, F y) {
     if (y == 2.0f) return x * x;
     return fpow(x, y);
 }
-// x ** y1 and x ** y2 sharing one log2 (flames, warm fades)
+// x ** y1 and x ** y2 sharing one log2 (flames)
 STRAND_HOT inline void fpow2(F x, F y1, F y2, F& o1, F& o2) {
     if (x <= 0.0f) { o1 = y1 == 0.0f ? F(1.0f) : F(0.0f); o2 = y2 == 0.0f ? F(1.0f) : F(0.0f); return; }
     F l = flog2(x);
@@ -209,6 +219,19 @@ STRAND_HOT inline uint32_t hash32(int32_t a, int32_t b) {
 }
 // hash() as a float in [0, 1) (24 bits)
 STRAND_HOT inline F hashF(int32_t a, int32_t b) { return F((int32_t)(hash32(a, b) >> 8)) * 5.96046448e-8f; }
+// fx.js vnoise(x, k): smooth value noise in [0, 1), hash(i, k) at whole numbers, eased between them
+// (aurora's Wave randomness). Along the strand x moves slowly, so the two hashes are kept until x
+// crosses a whole number; the result is the same as working them out each time.
+struct VNoise {
+    int32_t k, i; F a, d; // the cell i and its ends: a = hash(i, k), d = hash(i + 1, k) - a
+    void init(int32_t salt) { k = salt; i = 0; a = hashF(0, k); d = hashF(1, k) - a; }
+    __attribute__((noinline)) F at(F x) {
+        const int32_t j = ifloor(x);
+        if (j != i) { i = j; a = hashF(j, k); d = hashF(j + 1, k) - a; }
+        const F f = x - F(j);
+        return a + d * (f * f * (3.0f - 2.0f * f));
+    }
+};
 // thresholds: (h < thrLess(x)) == (h / 2^32 < x), (h < thrLE(x)) == (h / 2^32 <= x), exact
 inline uint64_t thrLess(float x) {
     if (!(x > 0.0f)) return 0;
@@ -322,6 +345,34 @@ STRAND_HOT inline void addW(Color* v, int n, F x, const V3& c, F k, int32_t w) {
     F invW = 1.0f / F(w);
     for (int32_t j = 0; j < w; j++) addF(v, n, x - F(j), c, k * (1.0f - F(j) * invW * 0.5f));
 }
+// The settings' own paths (variety, crest and fade shapes) call these out of line, so the
+// default paths' loops stay as small as they were.
+#define STRAND_OUTLINE __attribute__((noinline))
+// fx.js sizeOf: Size variety's per-thing share of a size setting, size * (1 - x * h) rounded, at least
+// one light (never bigger than the setting). x = 0 is the setting itself.
+STRAND_OUTLINE int32_t sizeOf(F size, F x, F h) {
+    const int32_t z = iround(x != 0.0f ? size * (1.0f - x * h) : size);
+    return z < 1 ? 1 : z;
+}
+// fx.js addGlow: a glow sz lights wide centered on light i (sz > 1; at 1 it is add). A fractional size
+// lights the two edge lights partly; soft dims the outer lights toward the edge. Each light is added
+// once, so going out from the middle both ways adds what fx.js's left-to-right walk does.
+STRAND_OUTLINE void addGlow(Color* v, int n, int i, const V3& c, F k, F sz, F soft) {
+    const F h = sz / 2.0f + 0.5f;
+    const int32_t R = -ifloor(F(1.0f) - h); // Math.ceil(h - 1)
+    add(v, n, i, c, k);                     // d = 0: weight min(1, h) = 1
+    for (int32_t a = 1; a <= R; a++) {
+        const F w = fminF(F(1.0f), h - F(a)) * (1.0f - soft * F(a) / h);
+        if (!(w > 0.0f)) continue;
+        add(v, n, i - a, c, k * w);
+        add(v, n, i + a, c, k * w);
+    }
+}
+// x ** y for the settings that reshape a curve (Crest shape, Fade tail), off the default paths
+STRAND_OUTLINE F fpowCold(F x, F y) { return fpow(x, y); }
+// fx.js vary(h, x) = exp((h - .5) * 2 * ln(1 + 3x)), with l2 = 2 * log2(1 + 3x) worked out once
+inline F varyL2(F x) { return F(2.0f) * flog2(1.0f + 3.0f * x); }
+STRAND_OUTLINE F vary(F h, F l2) { return fexp2((h - 0.5f) * l2); }
 // fx.js addFlame with exponents e1 = 1 + red, e2 = 1 + red * 2.3
 STRAND_HOT inline void addFlame(Color* v, int n, int i, const V3& c, F b, F e1, F e2) {
     F p1, p2; fpow2(b, e1, e2, p1, p2);
@@ -432,6 +483,133 @@ struct PatGen {
     }
 };
 
+// fx.js soften: edge softness on a 0..1 blend. 1 leaves it, lower squeezes it toward its middle, 0 is a step.
+STRAND_HOT inline F soften(F x, F e) { return e >= 1.0f ? x : clampF((x - 0.5f) / fmaxF(F(0.001f), e) + 0.5f, F(0.0f), F(1.0f)); }
+// fx.js lagLeft: Softness 0..1 as the share of the way a light has left to go after 60 ms
+inline F lagLeft(F soft) { return soft > 0.0f ? 0.92f * fpow(soft, F(0.374f)) : F(0.0f); }
+
+// ---------------------------------------------------------------- 2-D value noise (fx.js ph2, pfbm)
+// Picture patterns, aurora's wobble, wander and wander blends. ph2 is bit-exact; its value is taken to
+// 24 bits as hashF does (fx.js keeps 32: a difference under 6e-8).
+STRAND_HOT inline uint32_t ph2u(int32_t i, int32_t j, int32_t s) {
+    uint32_t h = (uint32_t)i * 374761393u + (uint32_t)j * 668265263u + (uint32_t)s * 982451653u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+STRAND_HOT inline F ph2(int32_t i, int32_t j, int32_t s) { return F((int32_t)(ph2u(i, j, s) >> 8)) * 5.96046448e-8f; }
+// fx.js pfbm: octaves of pn2, each half as strong and 2.03x as fine, salts s, s + 17, ... (the effects
+// walk pn2 along their rows themselves: aurora, wander, picture)
+const float PFBM_F[4] = { 1.0f, 2.03f, 4.1209f, 8.365427f };          // 2.03 ** k (fx.js f *= 2.03, in double)
+const float PFBM_INV[5] = { 0.0f, 2.0f, 1.33333333f, 1.14285714f, 1.06666667f }; // 1 / (sum of the weights)
+
+// ---------------------------------------------------------------- smallest patch (fx.js eatSpecks)
+// Runs of lights (key: a color index a light, -1 dark) shorter than minRun with the same key on both
+// sides take the color of the nearer light just outside them, unless keep[i] is set for any light in
+// the run. v: 3 floats a light. ate: one byte a light kept between frames (1: eaten last frame), so a
+// run that was eaten stays eaten until it is a light longer than minRun.
+STRAND_OUTLINE void eatSpecks(float* v, int n, int32_t* key, const uint8_t* keep, int32_t minRun, uint8_t* ate) {
+    if (!(minRun > 1)) { memset(ate, 0, (size_t)n); return; }
+    // the runs as fx.js lists them first (from the keys as they are), then each but the first and the last in turn
+    for (int a = 0; a < n;) {
+        int b = a;
+        while (b + 1 < n && key[b + 1] == key[a]) b++;
+        const int next = b + 1;
+        if (a > 0 && b < n - 1) {
+            const int32_t kl = key[a - 1], kr = key[b + 1];
+            int32_t was = 0;
+            for (int i = a; i <= b; i++) was |= ate[i] & 1;
+            bool eat = !(b - a + 1 >= minRun + was || kl != kr || kl == key[a]);
+            if (eat) for (int i = a; i <= b; i++) if (keep[i]) { eat = false; break; }
+            if (eat) for (int i = a; i <= b; i++) {
+                const int src = i - a < b - i ? a - 1 : i - a > b - i ? b + 1 : (F(i - a) < F(b - a) / 2.0f ? a - 1 : b + 1);
+                v[i * 3] = v[src * 3]; v[i * 3 + 1] = v[src * 3 + 1]; v[i * 3 + 2] = v[src * 3 + 2];
+                key[i] = kl; ate[i] |= 2;
+            }
+        }
+        a = next;
+    }
+    for (int i = 0; i < n; i++) ate[i] >>= 1;
+}
+
+// ---------------------------------------------------------------- Pattern's runs (fx.js patRuns)
+// The groups (seq steps, else C colors, else white) laid out by Color order into entries, each a group
+// and its lights (seq's own counts, else Lights per color; one block per color: the strand split evenly
+// among the lit groups), then the runs: each entry, and Dark lights between colors after every lit entry
+// followed by a lit one (the last followed by the first). plan() counts, fill() writes.
+struct SpreadRuns {
+    const uint8_t* gf; const uint16_t* gn; uint16_t run, N, blockN; uint8_t G, layout, nLit, lit[STRAND_MAX_STEPS];
+    int32_t gap; uint32_t count;
+    uint16_t nR; uint32_t L; bool flame;
+    SpreadRuns() : gf(0), gn(0), run(1), N(0), blockN(1), G(0), layout(0), nLit(0), gap(0), count(0), nR(0), L(1), flame(false) {}
+    bool isLit(uint8_t g) const { return !(gf[g] & COLOR_OFF); }
+    uint16_t nOf(uint8_t g) const { return gn ? gn[g] : run; }
+    template <class Fn> void entries(Fn fn) const {
+        if (layout == OPT_blocks) { for (uint8_t k = 0; k < nLit; k++) fn(lit[k], blockN); return; }
+        if (layout == OPT_mirror && G > 2) { // there and back: 1 2 3 2 (then 1 again)
+            for (uint8_t j = 0; j < G; j++) fn(j, nOf(j));
+            for (int j = G - 2; j >= 1; j--) fn((uint8_t)j, nOf((uint8_t)j));
+            return;
+        }
+        if (layout == OPT_random && nLit > 1) { // a fixed shuffle from hashes, never the same group twice in a row
+            int32_t last = -1;
+            for (uint32_t j = 0; j < count; j++) {
+                uint32_t k = pickIdx(hash32((int32_t)j, 881), G);
+                if ((int32_t)k == last) k = (k + 1 + pickIdx(hash32((int32_t)j, 882), G - 1u)) % G;
+                fn((uint8_t)k, nOf((uint8_t)k));
+                last = (int32_t)k;
+            }
+            return;
+        }
+        for (uint8_t j = 0; j < G; j++) fn(j, nOf(j));
+    }
+    template <class Fn> void runs(Fn fn) const { // fn(group or 255 for dark, lights)
+        int first = -1, prev = -1; uint16_t prevN = 0;
+        entries([&](uint8_t g, uint16_t nn) {
+            if (prev >= 0) { fn((uint8_t)prev, prevN); if (gap && isLit((uint8_t)prev) && isLit(g)) fn(255, (uint16_t)gap); }
+            else first = g;
+            prev = g; prevN = nn;
+        });
+        if (prev >= 0) { fn((uint8_t)prev, prevN); if (gap && isLit((uint8_t)prev) && isLit((uint8_t)first)) fn(255, (uint16_t)gap); }
+    }
+    void plan(const uint8_t* f, const uint16_t* counts, uint16_t perColor, uint8_t groups, uint16_t n, uint8_t lay, int32_t darkGap) {
+        gf = f; gn = counts; run = perColor; G = groups; N = n; layout = lay; gap = darkGap > 0 ? (darkGap > 65535 ? 65535 : darkGap) : 0;
+        nLit = 0;
+        uint32_t sum = 0;
+        for (uint8_t j = 0; j < G; j++) { if (isLit(j)) lit[nLit++] = j; sum += nOf(j); }
+        blockN = (uint16_t)(nLit ? (N + nLit - 1) / nLit : 1); if (!blockN) blockN = 1;
+        // random: max(24, ceil(n / per) + 4) entries, per the average lights a group, worked out exactly
+        // (fx.js divides in double, which can land a hair past a whole number)
+        const uint32_t c = (uint32_t)(((uint64_t)N * G + sum - 1) / sum) + 4;
+        count = c > 24 ? c : 24;
+        uint32_t nr = 0, tot = 0; bool fl = false;
+        runs([&](uint8_t g, uint16_t nn) { nr++; tot += nn; if (g != 255 && isLit(g) && (gf[g] & COLOR_FLICKER)) fl = true; });
+        nR = (uint16_t)(nr > 65535 ? 65535 : nr); L = tot ? tot : 1; flame = fl;
+    }
+    void fill(uint32_t* ra, uint8_t* rg) const {
+        uint32_t k = 0, a = 0;
+        runs([&](uint8_t g, uint16_t nn) { if (k < nR) { ra[k] = a; rg[k] = g == 255 || !isLit(g) ? 255 : g; } k++; a += nn; });
+    }
+};
+
+// fx.js patOff: how far a moving pattern of L lights has traveled at t (Travel speed, Reverse every,
+// Back and forth, Marquee steps), modulo L where that changes nothing (the pattern repeats every L lights),
+// so it stays small enough for float.
+F patOff(F t, const float* o, const uint8_t* oi, int32_t L) {
+    const F speed = F(o[oi[K_speed]]), flip = F(o[oi[K_flipEvery]]), bl = F(o[oi[K_bounceLen]]), m = F(o[oi[K_marquee]]);
+    F off = flip > 0.0f ? speed * (flip - fabsF(fmodF(t, F(2.0f) * flip) - flip)) : t * speed;
+    if ((uint8_t)o[oi[K_dir]] == OPT_bounce) {
+        // swings span lights and back, slowing into each turn like a pendulum; Auto is the pattern, kept to 8..16
+        const F span = bl != 0.0f ? bl : clampF(F(L), F(8.0f), F(16.0f));
+        off = span * (1.0f - fsin(PI_F * fmodF(off / span, F(2.0f)) + 1.57079633f)) / 2.0f;
+    } else off = fmodF(off, F(L));
+    if (m >= 1.0f) off = F(ifloor(off));
+    else if (m > 0.0f) {
+        const F a = F(ifloor(off)), g = clampF((off - a - m) / (1.0f - m), F(0.0f), F(1.0f));
+        off = a + g + (g * g * (3.0f - 2.0f * g) - g) * m;
+    }
+    return off;
+}
+
 // ---------------------------------------------------------------- simple effects: the palette as a table (fx.js paletteLut)
 // screen byte (and 256, the same as 255) -> linear light, (k / 255) ^ 2.2 as float bits
 const uint32_t GAMMA_LIN[257] STRAND_FLASH = {
@@ -483,13 +661,15 @@ STRAND_HOT inline bool finite(float x) { return x == x && x < 3.0e38f && x > -3.
 const float SPREAD = 0.06f; // fx.js SPREAD
 // The palette as 256 screen colors: each color a peak at its position that fades into the fill over
 // its spread, or with no fill a straight blend from each color to the next in position order.
+// blend (Color blending): below 1 each blend is softened toward a step (fx.js soften), and with a fill
+// a light two colors overlap on leans toward the nearer one.
 struct PalTable {
     V3 C[STRAND_MAX_COLORS], fill;
     F pos[STRAND_MAX_COLORS], inv[STRAND_MAX_COLORS]; // inv: 1 / max(.004, spread)
     uint8_t by[STRAND_MAX_COLORS];                    // the colors in position order
-    int L; bool hasFill;
-    void init(const Color* c, int n, const Config& cfg, bool withFill, const Color& fillC) {
-        L = n; hasFill = withFill;
+    int L; bool hasFill; F blend;
+    void init(const Color* c, int n, const Config& cfg, bool withFill, const Color& fillC, F bl) {
+        L = n; hasFill = withFill; blend = bl;
         if (withFill) fill = toScr(fillC);
         for (int j = 0; j < n; j++) {
             C[j] = toScr(c[j]);
@@ -510,14 +690,18 @@ struct PalTable {
             if (nx == 0) return C[by[0]];
             const int a = by[nx - 1], z = by[nx];
             const F span = pos[z] - pos[a];
-            return mix3(C[a], C[z], span <= 0.0f ? F(1.0f) : (x - pos[a]) / span);
+            return mix3(C[a], C[z], soften(span <= 0.0f ? F(1.0f) : (x - pos[a]) / span, blend));
         }
         const F x = F(i) * 0.00390625f;
-        F ws = 0.0f; V3 acc = v3(0.0f, 0.0f, 0.0f);
+        F ws = 0.0f, wt = 0.0f; V3 acc = v3(0.0f, 0.0f, 0.0f);
+        int top = -1;
         for (int j = 0; j < L; j++) {
-            const F d0 = fabsF(x - pos[j]), w = 1.0f - fminF(d0, 1.0f - d0) * inv[j];
-            if (w > 0.0f) { ws = ws + w; acc.r = acc.r + w * C[j].r; acc.g = acc.g + w * C[j].g; acc.b = acc.b + w * C[j].b; }
+            const F d0 = fabsF(x - pos[j]), w0 = 1.0f - fminF(d0, 1.0f - d0) * inv[j];
+            if (w0 > wt) { wt = w0; top = j; }
+            if (w0 > 0.0f) { const F w = soften(w0, blend); if (w > 0.0f) { ws = ws + w; acc.r = acc.r + w * C[j].r; acc.g = acc.g + w * C[j].g; acc.b = acc.b + w * C[j].b; } }
         }
+        // overlaps: lean toward the nearest color as blending goes down
+        if (blend < 1.0f && ws > 1.0f) { const F q = 1.0f - blend, kq = q * ws; acc = v3(acc.r * blend + C[top].r * kq, acc.g * blend + C[top].g * kq, acc.b * blend + C[top].b * kq); }
         if (ws <= 1.0f) { const F k = 1.0f - ws; return v3(fill.r * k + acc.r, fill.g * k + acc.g, fill.b * k + acc.b); }
         const F k = 1.0f / ws;
         return scale3(acc, k);
@@ -529,12 +713,20 @@ inline size_t align4(size_t x) { return (x + 3) & ~(size_t)3; }
 } // namespace
 
 // ---------------------------------------------------------------- list entries
-struct Engine::Particle { float a, b; uint8_t c, c2; };            // burst (x, t0), ripple (x, t0), popcorn (x, v)
-struct Engine::Eye { float t0, life, p; int16_t x; uint8_t c; };
-struct Engine::Drop { float t0; uint8_t c; };
+// burst (x, t0), ripple (x, t0), popcorn (x, v), rain (x, v). r: the 24 bits of a Math.random() kept with
+// it (burst: its size, rain: its brightness), so it stays 12 bytes. A raindrop with Size variety keeps its
+// size - 1 in r's low 5 bits instead, and its brightness's top 19 bits above them.
+static_assert(STRAND_MAX_COLORS <= 16, "Particle keeps color indices in 4 bits");
+struct Engine::Particle { float a, b; uint32_t c : 4, c2 : 4, r : 24; };
+// eyes. With Brightness variety, a float per eye (its peak) follows the list (configure). z: each eye's
+// size (Size variety's share, drawn when it appears, worked out then; in what was padding).
+struct Engine::Eye { float t0, life, p; int16_t x; uint8_t c, z; };
+// drip. dz: the drop's size (Drop size, and Size variety's share drawn when it starts; in padding)
+struct Engine::Drop { float t0; uint8_t c, dz; };
 struct Engine::GlintBurst { float t0; int16_t i; uint8_t reach; int8_t way; uint8_t c; };
 struct Engine::Flash { float t0, d, k; int16_t a, b; };
-// fireflies: m = bits 0-23 the Math.random() that set the peak (pk = 1 - peakVar * r), 24-25 state, 26-29 color
+// fireflies: m = bits 0-23 the Math.random() that set the peak (pk = 1 - peakVar * r; with Size variety they
+// share them with its share, see fxFireflies), 24-25 state, 26-29 color
 struct Engine::Firefly { float b, r; uint32_t m; };
 struct Engine::Mote { float x, u, h; }; // embers spark (x, u, h), murmuration flock (p, u, w)
 
@@ -569,12 +761,32 @@ bool parseColor(const char* s, Color& out, uint8_t& flags) {
     out.r = ch[0]; out.g = ch[1]; out.b = ch[2];
     return true;
 }
+// 0xRRGGBB as parseColor reads its hex
+static Color rgbColor(uint32_t rgb) {
+    Color c;
+    c.r = raw(perc(F((int32_t)((rgb >> 16) & 255u)) / 255.0f) * F(1.0f));
+    c.g = raw(perc(F((int32_t)((rgb >> 8) & 255u)) / 255.0f) * F(1.0f));
+    c.b = raw(perc(F((int32_t)(rgb & 255u)) / 255.0f) * F(1.0f));
+    return c;
+}
+
+static const PicFiles* g_pics = 0;
+void setPicFiles(const PicFiles* files) { g_pics = files; }
 
 void Config::clear() {
     fx = FX_none; over = OVER_none;
     memset(val, 0, sizeof(val)); memset(isSet, 0, sizeof(isSet));
     nC = nSeq = nGlint = nW = nBg = nPos = 0; hasBase = false; baseFlags = 0; speed = 1.0f;
     base.r = base.g = base.b = 0.0f;
+    img[0] = 0; imgW = imgH = 0;
+}
+bool Config::setImage(const char* id, int32_t width, int32_t height) {
+    img[0] = 0; imgW = imgH = 0;
+    if (!id || strlen(id) != 8 || width < 1 || height < 1 || width > PHOTO_W_MAX || height > PHOTO_H_MAX) return false;
+    for (int i = 0; i < 8; i++) if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return false;
+    memcpy(img, id, 9);
+    imgW = (uint16_t)width; imgH = (uint16_t)height;
+    return true;
 }
 bool Config::setFx(const char* name) { int i = findHash(FX_HASH, FX_COUNT, nameHash(name)); if (i < 0) return false; fx = (uint8_t)i; return true; }
 bool Config::setOverlay(const char* name) { int i = findHash(OVER_HASH, OVER_COUNT, nameHash(name)); if (i < 0) return false; over = (uint8_t)i; return true; }
@@ -586,9 +798,31 @@ bool Config::setNumber(const char* key, float v) {
     return true;
 }
 bool Config::setBool(const char* key, bool v) { return setNumber(key, v ? 1.0f : 0.0f); }
+// fx.js sliderToValue: a slider position (0..1000) as the value it stands for
+static float sliderValue(const Row& r, float pos) {
+    const uint8_t fl = rowFlags(r);
+    if ((fl & FLAG_ZERO) && pos <= 0.0f) return 0.0f;
+    if ((fl & FLAG_INF) && pos >= 1000.0f) return INF;
+    const F a = (fl & FLAG_ZERO) ? 1.0f : 0.0f, b = (fl & FLAG_INF) ? 999.0f : 1000.0f, x = clampF((F(pos) - a) / (b - a), F(0.0f), F(1.0f));
+    const F lo = F(r.min), hi = F(r.max);
+    const F v = (fl & FLAG_LOG) ? lo * fpow(hi / lo, x) : lo + (hi - lo) * x;
+    if (fl & FLAG_INT) return raw(F(iround(v)));
+    // three significant digits
+    const F av = fabsF(v);
+    int32_t e = ifloor(av != 0.0f ? flog2(av) * 0.301029996f : F(0.0f)) - 2;
+    F mag = 1.0f;
+    for (int32_t j = 0; j < (e < 0 ? -e : e); j++) mag = mag * 10.0f;
+    return e < 0 ? raw(F(iround(v * mag)) / mag) : raw(F(iround(v / mag)) * mag);
+}
 bool Config::setString(const char* key, const char* v) {
     int k = findHash(KEY_HASH, K_COUNT, nameHash(key));
     if (k < 0) return false;
+    // fx.js compile: a slider setting saved as text is the slider's raw position (an editor bug saved some)
+    Row row; float slider;
+    if (v && *v && findRow(fx < FX_COUNT ? fx : (uint8_t)FX_none, over < OVER_COUNT ? over : (uint8_t)OVER_none, (uint8_t)k, row) && rowType(row) == TYPE_RANGE && parseNum(v, strlen(v), slider)) {
+        set((uint8_t)k, sliderValue(row, slider));
+        return true;
+    }
     int o = findHash(OPT_HASH, OPT_COUNT, nameHash(v));
     // fx.js keeps unknown strings too; they match no branch, which OPT_UNKNOWN reproduces
     set((uint8_t)k, (float)(o < 0 ? OPT_UNKNOWN : o));
@@ -652,13 +886,15 @@ Engine* Engine::create() { void* m = malloc(sizeof(Engine)); return m ? new (Hea
 void Engine::destroy(Engine* e) { if (!e) return; e->~Engine(); free(e); }
 
 void Engine::release() {
+    // a picture of your own: its file goes back first (fx_ is FX_none until a configure, so nothing else is read then)
+    if (fx_ == FX_picture && mem_ && xs_ && o_ && (uint8_t)o_[oi_[K_pattern]] == OPT_photo) photoClose();
     if (mem_) free(mem_);
     mem_ = 0; memBytes_ = memUsed_ = 0;
     if (look_) free(look_);
     look_ = 0; lookBytes_ = 0; o_ = 0; C_ = 0; cFlags_ = 0; G_ = 0; w_ = 0; bg_ = 0;
     nC_ = nG_ = nBg_ = 0; cw_ = false; ok_ = false;
     memset(oi_, 0, sizeof(oi_));
-    pat_ = 0; patFlags_ = 0; patLen_ = patStored_ = 0; patFlicker_ = false; groups_ = 0; nGroups_ = 0;
+    pat_ = 0; patFlags_ = 0; patLen_ = patStored_ = 0; patFlicker_ = false; nGroups_ = 0; runA_ = 0; runG_ = 0; nRuns_ = 0; runL_ = 1;
     fv_ = 0; ft_ = 0; fn_ = 0; gm_ = 1.0f; gt_ = 0.0f; hasGt_ = false;
     own_ = 0; twN_ = 1; thrWild_ = thrOn_ = thrBurst_ = 0;
     tb_ = 0; jb_ = 0;
@@ -668,14 +904,15 @@ void Engine::release() {
     heat_ = 0; heatM_ = 0; acc_ = 0.0f;
     ff_ = 0;
     cwThr_ = 0; cyc_ = 0; nCyc_ = 0;
-    wo_ = 0; wb_ = 0; wCur_ = 0; wTo_ = 0; wWw_ = 0; wShF_ = wWr_ = wAcc_ = 0.0f; wShI_ = 0; wInit_ = w0_ = false;
+    wShF_ = 0.0f; wShI_ = 0; wInit_ = w0_ = false;
     motes_ = 0; nMotes_ = capMotes_ = 0; motesInit_ = false; eBed_ = 0; eBedN_ = 0; eAcc_ = mAcc_ = 0.0f;
     rb_ = 0; rc_ = 0; rPl_ = 0.0f; rPool_ = 0; rPc_ = 0;
     stX_ = 0.0f; stH_ = 0; stK_ = 0;
     prK_ = 0; prI_ = 0; prHas_ = false;
     gl_ = 0; glc_ = 0; gb_ = 0; nGb_ = capGb_ = 0;
     fl_ = 0; nFl_ = 0; thNx_ = 0.0f; thHasNx_ = false;
-    img_ = 0; bl_ = 0; spd_ = 1.0f;
+    img_ = 0; bl_ = 0; spd_ = 1.0f; gx_ = 0.0f;
+    xs_ = 0;
 }
 
 void* Engine::carve(size_t bytes) {
@@ -734,12 +971,34 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
     over_ = cfg.over < OVER_COUNT ? cfg.over : (uint8_t)OVER_none;
     // The look's own block: the settings that are not 0 (the rest share o_[0]), then the palette (C,
     // else the pattern's colors without "off"; never empty), glint colors, weights and background colors.
+    // fx.js compile: the old on/off "steps" of a moving pattern is Marquee steps 1, unless the look sets marquee
+    const bool oldSteps = cfg.has(K_steps) && cfg.val[K_steps] != 0.0f && !cfg.has(K_marquee);
+    // and Pattern looks saved before Chase merged into it: one block per color is the blocks layout, and
+    // fade lights are Softness, fade / the average lights per color (seq's lit steps, else Lights per color)
+    const bool pat = fx_ == FX_spread;
+    const bool oldBlocks = pat && cfg.has(K_blocks) && cfg.val[K_blocks] != 0.0f && !cfg.has(K_layout);
+    float oldSoft = -1.0f;
+    if (pat && cfg.has(K_fadeLen) && cfg.val[K_fadeLen] > 0.0f && !cfg.has(K_soft)) {
+        uint32_t lit = 0, sum = 0;
+        for (uint8_t i = 0; i < cfg.nSeq; i++) if (!(cfg.seqFlags[i] & COLOR_OFF)) { lit++; sum += cfg.seqN[i]; }
+        const float run = cfg.has(K_run) && cfg.val[K_run] != 0.0f ? cfg.val[K_run] : 1.0f;
+        const F per = lit ? F((int32_t)sum) / F((int32_t)lit) : fmaxF(F(1.0f), F(run));
+        oldSoft = raw(fminF(F(1.0f), F(cfg.val[K_fadeLen]) / per));
+    }
+    auto value = [&](uint8_t k) {
+        return k == K_marquee && oldSteps ? 1.0f : k == K_layout && oldBlocks ? (float)OPT_blocks : k == K_soft && oldSoft >= 0.0f ? oldSoft : cfg.get(k);
+    };
     uint8_t nz = 0;
-    for (uint8_t k = 0; k < K_COUNT; k++) oi_[k] = cfg.get(k) != 0.0f ? ++nz : 0;
+    for (uint8_t k = 0; k < K_COUNT; k++) oi_[k] = value(k) != 0.0f ? ++nz : 0;
     uint8_t nC = cfg.nC;
     if (!nC) for (uint8_t i = 0; i < cfg.nSeq && nC < STRAND_MAX_COLORS; i++) if (!(cfg.seqFlags[i] & COLOR_OFF)) nC++;
     const bool fromSeq = !cfg.nC && nC;
     if (!nC) nC = 1;
+    // Picture in its own colors (Colors "own"): a built-in pattern plays in PIC_OWN instead of the look's colors
+    int ownK = -1;
+    if (fx_ == FX_picture && (uint32_t)value(K_colors) == OPT_own)
+        for (uint8_t k = 0; k < PIC_OWN_COUNT; k++) if (PIC_OWN_OPT[k] == (uint32_t)value(K_pattern)) ownK = k;
+    if (ownK >= 0) nC = (uint8_t)(PIC_OWN_BEGIN[ownK + 1] - PIC_OWN_BEGIN[ownK]);
     const uint8_t nG = cfg.nGlint > STRAND_MAX_GLINT ? STRAND_MAX_GLINT : cfg.nGlint;
     const uint8_t nBg = cfg.nBg > STRAND_MAX_BG ? STRAND_MAX_BG : cfg.nBg ? cfg.nBg : cfg.hasBase ? 1 : 0;
     const bool hasW = cfg.nW == nC;
@@ -756,9 +1015,10 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
         cFlags_ = p;
     }
     o_[0] = 0.0f;
-    for (uint8_t k = 0; k < K_COUNT; k++) if (oi_[k]) o_[oi_[k]] = cfg.get(k);
+    for (uint8_t k = 0; k < K_COUNT; k++) if (oi_[k]) o_[oi_[k]] = value(k);
     nC_ = 0;
-    if (cfg.nC) { for (uint8_t i = 0; i < cfg.nC; i++) { C_[nC_] = cfg.C[i]; cFlags_[nC_++] = cfg.cFlags[i]; } }
+    if (ownK >= 0) { for (uint32_t i = PIC_OWN_BEGIN[ownK]; i < PIC_OWN_BEGIN[ownK + 1]; i++) { C_[nC_] = rgbColor(PIC_OWN_RGB[i]); cFlags_[nC_++] = 0; } }
+    else if (cfg.nC) { for (uint8_t i = 0; i < cfg.nC; i++) { C_[nC_] = cfg.C[i]; cFlags_[nC_++] = cfg.cFlags[i]; } }
     else if (fromSeq) { for (uint8_t i = 0; i < cfg.nSeq && nC_ < STRAND_MAX_COLORS; i++) if (!(cfg.seqFlags[i] & COLOR_OFF)) { C_[nC_] = cfg.seqC[i]; cFlags_[nC_++] = cfg.seqFlags[i]; } }
     else { C_[0] = WHITE; cFlags_[0] = 0; nC_ = 1; }
     nG_ = nG; for (uint8_t i = 0; i < nG_; i++) G_[i] = cfg.glint[i];
@@ -768,7 +1028,7 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
     else if (nBg_) bg_[0] = cfg.base;
     // The simple effects have no background pass: static and blends take the first background color
     // as the fill of their palette table instead.
-    const bool simple = fx_ == FX_solid || fx_ == FX_gradient || fx_ == FX_static || fx_ == FX_blends;
+    const bool simple = fx_ == FX_solid || fx_ == FX_gradient || fx_ == FX_static || fx_ == FX_blends || fx_ == FX_wblends;
     const bool hasFill = simple && nBg_ > 0;
     if (simple) nBg_ = 0;
     spd_ = cfg.speed > 0.0f ? cfg.speed : 1.0f;
@@ -793,30 +1053,39 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
     }
     // only the effects that pick colors get the thresholds, only those that run through them in order the cycle
     const bool usesPick = cw_ && ((fx_ == FX_twinkle && o_[oi_[K_random]] > 0.0f) || fx_ == FX_wicks || fx_ == FX_burst || (fx_ == FX_procession && ON(shuffle)) ||
-        fx_ == FX_eyes || fx_ == FX_ripple || fx_ == FX_popcorn || fx_ == FX_fireflies || fx_ == FX_rain || (over_ == OVER_glints && SEL(glintColor) == OPT_palette));
-    const bool usesSeq = cw_ && ((fx_ == FX_twinkle && o_[oi_[K_random]] < 1.0f) || fx_ == FX_trail || (fx_ == FX_procession && !ON(shuffle)) || fx_ == FX_wipe ||
+        fx_ == FX_eyes || fx_ == FX_trail || fx_ == FX_ripple || fx_ == FX_popcorn || fx_ == FX_fireflies || fx_ == FX_rain || (fx_ == FX_bloom && SEL(pick) != OPT_next) || (over_ == OVER_glints && SEL(glintColor) == OPT_palette));
+    const bool usesSeq = cw_ && ((fx_ == FX_twinkle && o_[oi_[K_random]] < 1.0f) || (fx_ == FX_procession && !ON(shuffle)) || fx_ == FX_wipe ||
         fx_ == FX_snow || (fx_ == FX_drip && ON(cycle)) || fx_ == FX_juggle || fx_ == FX_dissolve || fx_ == FX_balls || fx_ == FX_murmuration);
-    const bool usesWw = cw_ && fx_ == FX_wander;
 
     const uint32_t N = n;
     const int32_t fadeLen = iround(O(fadeLen)), darkGap = iround(O(darkGap));
     const uint8_t fadeShape = SEL(fadeShape);
-    const bool blocks = fx_ == FX_spread && ON(blocks);
 
-    // pattern groups: seq, else C one light each, else white
+    // pattern groups (fx.js o.groups): seq, else C one light each, else white
     static const uint8_t ZERO_FLAG = 0;
     static const uint16_t ONE = 1;
+    const Color* gC = cfg.nSeq ? cfg.seqC : cfg.nC ? cfg.C : &WHITE;
+    const uint8_t* gF = cfg.nSeq ? cfg.seqFlags : cfg.nC ? cfg.cFlags : &ZERO_FLAG;
+    const uint8_t nGr = cfg.nSeq ? cfg.nSeq : cfg.nC ? cfg.nC : 1;
+    // chase, breathe and heartbeat read the pattern expanded light by light (fx.js o.pat)
     PatGen gen;
     if (cfg.nSeq) gen.init(cfg.seqC, cfg.seqFlags, cfg.seqN, 0, cfg.nSeq, fadeLen, darkGap, fadeShape);
     else if (cfg.nC) gen.init(cfg.C, cfg.cFlags, 0, 1, cfg.nC, fadeLen, darkGap, fadeShape);
     else gen.init(&WHITE, &ZERO_FLAG, &ONE, 0, 1, fadeLen, darkGap, fadeShape);
-    const bool usesPat = (fx_ == FX_spread && !blocks) || fx_ == FX_chase || fx_ == FX_breathe || fx_ == FX_heartbeat;
+    const bool usesPat = fx_ == FX_chase || fx_ == FX_breathe || fx_ == FX_heartbeat;
     bool patFlicker = false;
     uint32_t L = usesPat ? gen.length(patFlicker) : 0;
     if (L > STRAND_MAX_PATTERN) L = STRAND_MAX_PATTERN; // fx.js has no limit; patterns this long are not useful on a strand
-    uint32_t stored = fx_ == FX_chase ? L : (L < N ? L : N);
-    bool flicker = blocks ? false : patFlicker;
-    if (blocks) for (uint8_t i = 0; i < nC_; i++) if (cFlags_[i] & COLOR_FLICKER) flicker = true;
+    const uint32_t stored = fx_ == FX_chase ? L : (L < N ? L : N);
+    // Pattern (spread) reads runs instead (fx.js patRuns): each a group's color or dark, and how many lights
+    SpreadRuns sr;
+    bool flicker = false;
+    if (fx_ == FX_spread) {
+        const int32_t r = iround(O(run));
+        const uint16_t run = (uint16_t)(r < 1 ? 1 : r > 65535 ? 65535 : r); // fx.js Math.max(1, Math.round(o.run || 1))
+        sr.plan(gF, cfg.nSeq ? cfg.seqN : 0, run, nGr, (uint16_t)N, SEL(layout), darkGap);
+        flicker = sr.flame;
+    }
     const bool needFlame = fx_ == FX_wicks || fx_ == FX_candles || (fx_ == FX_spread && flicker);
 
     // list capacities: far above the expected count, never above fx.js's own caps
@@ -844,12 +1113,17 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
     if (fx_ == FX_fire) heatM = (uint16_t)(SEL(origin) == OPT_one ? N : (N + 1) / 2 + 1);
     if (fx_ == FX_embers) {
         // a spark lives until it cools to .06 (from at most 1: life * ln(1 / .06)) or crosses the
-        // strand (its speed never drops below .05: 48 / speed seconds), whichever comes first
-        capMotes = CAP(O(rate) * (fminF(O(life) * 2.8134f, F(48.0f) / O(speed)) + 0.1f), 200);
+        // strand (its speed never drops below .05: 48 / speed seconds), whichever comes first. With Spark
+        // reach it cools over distance instead, so only the crossing bounds it. (bed: Whole strand is INF,
+        // rounded to 2e9 at most, then the strand)
+        const F lives = ON(reach) ? F(48.0f) / O(speed) : fminF(O(life) * 2.8134f, F(48.0f) / O(speed));
+        capMotes = CAP(O(rate) * (lives + 0.1f), 200);
         int32_t b = iround(O(bed));
         bedN = (uint16_t)(b < 0 ? 0 : (uint32_t)b > N ? N : (uint32_t)b);
     }
     if (fx_ == FX_murmuration) { int32_t m = iround(O(flocks)); capMotes = (uint16_t)(m < 0 ? 0 : m); }
+    // embers with Size variety: each spark's size, a byte, after the list
+    const size_t moteSz = fx_ == FX_embers && ON(sizeVar) ? capMotes : 0;
     if (fx_ == FX_rain) {
         // a drop takes 2.49 s / gravity to fall the whole strand (at any length)
         capParts = CAP(O(rate) * (F(2.49f) / O(gravity) + 0.1f), 200);
@@ -860,26 +1134,34 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
 
     // one allocation for everything
     size_t sz = 0;
-    sz += align4(stored * sizeof(Color)) + (fx_ == FX_spread ? align4(stored) : 0);
+    sz += align4(stored * sizeof(Color));
+    if (fx_ == FX_spread) sz += align4((size_t)nGr * sizeof(Color)) + align4(nGr) + align4((size_t)sr.nR * 4) + align4(sr.nR);
     if (needFlame) sz += align4(N * 4) + align4(N * 2) + align4(N * 4);
     if (fx_ == FX_twinkle && o_[oi_[K_burst]] > 0.0f) sz += align4(N);
     if (fx_ == FX_trail) sz += align4(N * 6);
     if (fx_ == FX_juggle) sz += align4(N * 12);
-    sz += align4((size_t)capParts * sizeof(Particle)) + align4((size_t)capEyes * sizeof(Eye));
+    // eyes with Brightness variety: each eye's peak, after the list
+    const size_t eyePk = fx_ == FX_eyes && ON(peakVar) ? (size_t)capEyes * 4 : 0;
+    sz += align4((size_t)capParts * sizeof(Particle)) + align4((size_t)capEyes * sizeof(Eye) + eyePk);
     sz += align4((size_t)capDrops * sizeof(Drop)) + align4((size_t)capSplash * 4);
     sz += align4((size_t)nFlakes * 4) + align4((size_t)heatM * 4);
-    if (fx_ == FX_fireflies) sz += align4(N * sizeof(Firefly));
-    if (fx_ == FX_wander) sz += align4(N * 4) + align4(N * 6) + align4(nC_ * sizeof(Color)) + align4(nC_);
-    sz += align4((size_t)capMotes * sizeof(Mote)) + align4((size_t)bedN * 2);
+    // fireflies with Travel variety: each light's pace (fx.js f.dv) as a float after the lights
+    const size_t flyDv = fx_ == FX_fireflies && ON(driftVar) ? (size_t)N * 4 : 0;
+    if (fx_ == FX_fireflies) sz += align4(N * sizeof(Firefly) + flyDv);
+    sz += align4((size_t)capMotes * sizeof(Mote) + moteSz) + align4((size_t)bedN * 2);
     if (fx_ == FX_rain) sz += align4(N * 2) + align4(N);
     if (over_ == OVER_glints) sz += align4(N * 2) + align4(N) + align4((size_t)capGb * sizeof(GlintBurst));
     if (over_ == OVER_thunder) sz += align4(32 * sizeof(Flash));
     if (usesPick) sz += align4((nC_ - 1) * 4u);
     if (usesSeq) sz += align4(nCyc);
-    if (usesWw) sz += align4(nC_ * 4u);
-    const size_t imgBytes = fx_ == FX_gradient || fx_ == FX_static ? (size_t)N * 3 : fx_ == FX_blends ? 768 : 0;
+    const bool blendsLike = fx_ == FX_blends || fx_ == FX_wblends; // wander blends is blends with more settings
+    const size_t imgBytes = fx_ == FX_static ? (size_t)N * 3 : blendsLike ? 768 : 0;
     sz += align4(imgBytes);
-    if (fx_ == FX_blends) sz += align4(N * 6);
+    if (blendsLike) sz += align4(N * 6);
+    // the newer effects keep their state in one block each lays out itself (strand_fx_*.inc)
+    const size_t xsBytes = fx_ == FX_bloom ? bloomBytes() : fx_ == FX_rblends ? rblendsBytes() : fx_ == FX_picture ? pictureBytes(cfg) : fx_ == FX_wblends ? wblendsBytes()
+        : fx_ == FX_trail ? trailBytes() : fx_ == FX_eyes ? eyesBytes() : fx_ == FX_wander ? wanderBytes() : 0;
+    sz += align4(xsBytes);
     if (sz) {
         mem_ = (uint8_t*)malloc(sz);
         if (!mem_) { ok_ = false; return false; }
@@ -915,15 +1197,21 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
         auto rev = [](uint8_t* p, uint32_t len) { for (uint32_t i = 0; i < len / 2; i++) { uint8_t x = p[i]; p[i] = p[len - 1 - i]; p[len - 1 - i] = x; } };
         if (z < nCyc) { rev(cyc_, z); rev(cyc_ + z, nCyc - z); rev(cyc_, nCyc); }
     }
-    if (usesWw) wWw_ = (float*)carve(nC_ * 4u);
-    patLen_ = (uint16_t)L; patStored_ = (uint16_t)stored; patFlicker_ = patFlicker;
+    patLen_ = (uint16_t)L; patStored_ = (uint16_t)stored; patFlicker_ = flicker; // spread's flame
     pat_ = (Color*)carve(stored * sizeof(Color));
-    if (fx_ == FX_spread) patFlags_ = (uint8_t*)carve(stored);
     for (uint32_t i = 0; i < stored; i++) {
         V3 c; uint8_t fl = 0;
         if (!gen.next(c, fl)) break;
         pat_[i].r = raw(c.r); pat_[i].g = raw(c.g); pat_[i].b = raw(c.b);
-        if (patFlags_) patFlags_[i] = fl;
+    }
+    if (fx_ == FX_spread) {
+        // the groups' colors (dark ones flagged), then the runs: where each starts and its group (255: dark)
+        nGroups_ = nGr;
+        pat_ = (Color*)carve((size_t)nGr * sizeof(Color)); patFlags_ = (uint8_t*)carve(nGr);
+        for (uint8_t j = 0; j < nGr; j++) { pat_[j] = gC[j]; patFlags_[j] = gF[j]; }
+        nRuns_ = sr.nR; runL_ = sr.L;
+        runA_ = (uint32_t*)carve((size_t)sr.nR * 4); runG_ = (uint8_t*)carve(sr.nR);
+        sr.fill(runA_, runG_);
     }
     if (needFlame) {
         fv_ = (float*)carve(N * 4); ft_ = (uint16_t*)carve(N * 2); fn_ = (float*)carve(N * 4);
@@ -944,44 +1232,37 @@ bool Engine::configure(const Config& cfg, uint16_t n) {
     if (fx_ == FX_trail) tb_ = (uint16_t*)carve(N * 6);
     if (fx_ == FX_juggle) jb_ = (float*)carve(N * 12);
     capParts_ = capParts; parts_ = (Particle*)carve((size_t)capParts * sizeof(Particle));
-    capEyes_ = capEyes; eyes_ = (Eye*)carve((size_t)capEyes * sizeof(Eye));
+    capEyes_ = capEyes; eyes_ = (Eye*)carve((size_t)capEyes * sizeof(Eye) + eyePk);
     capDrops_ = capDrops; drops_ = (Drop*)carve((size_t)capDrops * sizeof(Drop));
     capSplash_ = capSplash; splash_ = (float*)carve((size_t)capSplash * 4);
     nFlakes_ = nFlakes; flakes_ = (float*)carve((size_t)nFlakes * 4);
     heatM_ = heatM; heat_ = (float*)carve((size_t)heatM * 4);
-    if (fx_ == FX_fireflies) ff_ = (Firefly*)carve(N * sizeof(Firefly));
-    if (fx_ == FX_wander) { wo_ = (float*)carve(N * 4); wb_ = (uint16_t*)carve(N * 6); wCur_ = (Color*)carve(nC_ * sizeof(Color)); wTo_ = (uint8_t*)carve(nC_); }
-    capMotes_ = capMotes; motes_ = (Mote*)carve((size_t)capMotes * sizeof(Mote));
+    if (fx_ == FX_fireflies) ff_ = (Firefly*)carve(N * sizeof(Firefly) + flyDv);
+    capMotes_ = capMotes; motes_ = (Mote*)carve((size_t)capMotes * sizeof(Mote) + moteSz);
     eBedN_ = bedN; eBed_ = (uint16_t*)carve((size_t)bedN * 2);
     if (fx_ == FX_rain) { rb_ = (uint16_t*)carve(N * 2); rc_ = (uint8_t*)carve(N); rPool_ = pool; }
     if (over_ == OVER_glints) { gl_ = (uint16_t*)carve(N * 2); glc_ = (uint8_t*)carve(N); capGb_ = capGb; gb_ = (GlintBurst*)carve((size_t)capGb * sizeof(GlintBurst)); }
     if (over_ == OVER_thunder) fl_ = (Flash*)carve(32 * sizeof(Flash));
+    xs_ = (uint8_t*)carve(xsBytes); // before the table: wblends sorts the table's colors into it
+    if (fx_ == FX_picture && SEL(pattern) == OPT_photo) photoInit(cfg);
     if (imgBytes) {
         img_ = (uint8_t*)carve(imgBytes);
-        if (fx_ == FX_gradient) {
-            // fx.js gradient: the palette colors blended in a loop, laid out once along the strand
-            V3 scr[STRAND_MAX_COLORS];
-            for (uint8_t j = 0; j < nC_; j++) scr[j] = toScr(C_[j]);
-            for (uint32_t i = 0; i < N; i++) {
-                const uint32_t x = (i * 256u / N) * nC_, a = x >> 8; // x / 256 along the loop of colors
-                const V3 c = mix3(scr[a % nC_], scr[(a + 1) % nC_], F((int32_t)(x & 255u)) * 0.00390625f);
-                img_[i * 3] = scrByte(c.r); img_[i * 3 + 1] = scrByte(c.g); img_[i * 3 + 2] = scrByte(c.b);
-            }
-        } else {
+        {
             // static: the palette table's color for each light; blends: the whole table
             // (the table's working numbers are ~350 bytes: on the heap for a moment, not on a small stack)
             PalTable* pt = (PalTable*)malloc(sizeof(PalTable));
             if (!pt) return false;
-            pt->init(C_, nC_, cfg, hasFill, hasFill ? bg_[0] : WHITE);
-            const uint32_t count = fx_ == FX_blends ? 256u : N;
+            pt->init(C_, nC_, cfg, hasFill, hasFill ? bg_[0] : WHITE, O(blend));
+            const uint32_t count = blendsLike ? 256u : N;
             for (uint32_t i = 0; i < count; i++) {
-                const V3 c = pt->at((int)(fx_ == FX_blends ? i : i * 256u / N));
+                const V3 c = pt->at((int)(blendsLike ? i : i * 256u / N));
                 img_[i * 3] = scrByte(c.r); img_[i * 3 + 1] = scrByte(c.g); img_[i * 3 + 2] = scrByte(c.b);
+                if (fx_ == FX_wblends) wblendsEntry(i, raw(c.r), raw(c.g), raw(c.b));
             }
             free(pt);
         }
     }
-    if (fx_ == FX_blends) bl_ = (uint16_t*)carve(N * 6);
+    if (blendsLike) bl_ = (uint16_t*)carve(N * 6);
     ok_ = true;
     return true;
 }
@@ -1018,10 +1299,17 @@ void Engine::render(float t, float dt, Color* out) {
     case FX_rain: fxRain(dt, out); break;
     case FX_murmuration: fxMurmuration(dt, out); break;
     case FX_solid: fxSolid(out); break;
-    case FX_gradient: case FX_static: fxImage(out); break;
-    case FX_blends: fxBlends(dt, out); break;
+    case FX_gradient: fxGradient(dt, out); break;
+    case FX_static: fxImage(out); break;
+    case FX_blends: fxBlends(t, dt, out); break;
+    case FX_bloom: fxBloom(t, dt, out); break;
+    case FX_rblends: fxRblends(t, dt, out); break;
+    case FX_picture: fxPicture(t, dt, out); break;
+    case FX_wblends: fxWblends(t, dt, out); break;
     default: break;
     }
+    // fx.js flipLights (o.flip, "Run from the other end"): the effect's lights in reverse, before the background
+    if (ON(flip)) for (int i = 0, j = n_ - 1; i < j; i++, j--) { const Color x = out[i]; out[i] = out[j]; out[j] = x; }
     if (nBg_ && o_[oi_[K_baseLevel]] > 0.0f) background(t, out);
     if (over_ == OVER_glints) overGlints(t, dt, out);
     else if (over_ == OVER_thunder) overThunder(t, out);
@@ -1194,32 +1482,87 @@ const float* Engine::flame(float tf, float dtf) {
     return fv_;
 }
 
-// ---------------------------------------------------------------- spread
-void Engine::fxSpread(float tf, float dtf, Color* v) {
-    const int n = n_;
-    const F t = tf;
-    const bool blocks = ON(blocks);
-    bool anyFl = patFlicker_;
-    if (blocks) { anyFl = false; for (uint8_t i = 0; i < nC_; i++) if (cFlags_[i] & COLOR_FLICKER) anyFl = true; }
-    const float* fv = anyFl ? flame(tf, dtf) : 0;
-    const F w = F(TWO_PI_F) / O(shimmerCycle), shim = O(shimmer);
-    const bool hasSh = ON(shimmer);
-    const F e1 = 1.6f, e2 = F(1.0f) + F(0.6f) * 2.3f; // addFlame's default red = .6
-    PatGen gen;
-    if (blocks) {
-        uint16_t each = (uint16_t)((n + nC_ - 1) / nC_); // Math.ceil(n / C.length)
-        gen.init(C_, cFlags_, 0, each, nC_, iround(O(fadeLen)), iround(O(darkGap)), SEL(fadeShape));
+// ---------------------------------------------------------------- moving patterns (fx.js patOff, patX)
+namespace {
+// A pattern of L lights moved along the strand by its Travel speed, Direction, Step like a marquee,
+// Reverse every and Back-and-forth distance (chase; spread when its speed is above 0). at(i), for
+// i = 0, 1, ... in turn, gives the pattern light that light i reads and f, the way to the next one.
+struct PatMove {
+    F off, mid; int32_t L, idx, prev; uint8_t dir;
+    void init(F t, const float* o, const uint8_t* oi, int32_t len, int n) {
+        L = len; dir = (uint8_t)o[oi[K_dir]];
+        off = patOff(t, o, oi, L);
+        mid = F(n - 1) / 2.0f; idx = prev = 0;
     }
-    int pi = 0;
+    STRAND_HOT int32_t at(int i, F& f) {
+        const F fi = F(i), m = fabsF(fi - mid);
+        const F x = dir == OPT_center ? m - off : dir == OPT_in ? m + off : dir == OPT_rev ? fi + off : fi - off;
+        const int32_t x0 = ifloor(x);
+        f = x - F(x0);
+        if (i == 0) idx = imod(x0, L);
+        else { idx += x0 - prev; while (idx < 0) idx += L; while (idx >= L) idx -= L; }
+        prev = x0;
+        return idx;
+    }
+};
+}
+
+// ---------------------------------------------------------------- spread (Pattern)
+// Each light reads the runs at u (fx.js patRead): its run's color, and near an edge the neighbor's,
+// blended over Softness x half of each run on either side (at least half a light each side while it
+// glides); into or out of dark the brightness eases as the eye sees it. Travel speed above 0 moves the
+// pattern (patOff, patX); the shimmer and the flicker stay with the lights.
+void Engine::fxSpread(float tf, float dtf, Color* v) {
+    const int n = n_, NR = nRuns_;
+    const F t = tf;
+    const float* fv = patFlicker_ ? flame(tf, dtf) : 0;
+    if (!NR) return;
+    const F w = F(TWO_PI_F) / O(shimmerCycle), shim = O(shimmer);
+    const bool hasSh = ON(shimmer), moving = O(speed) > 0.0f;
+    const F e1 = 1.6f, e2 = F(1.0f) + F(0.6f) * 2.3f; // addFlame's default red = .6
+    const F Lf = F((int32_t)runL_), off = moving ? patOff(t, o_, oi_, (int32_t)runL_) : F(0.0f);
+    const bool glide = moving && O(marquee) < 1.0f;
+    const F soft = O(soft) * 0.5f, h0 = glide ? F(0.5f) : F(0.0f), base = F(0.5f) - O(shift), mid = F(n - 1) / 2.0f;
+    const bool blends = soft > 0.0f || glide;
+    const uint8_t dir = SEL(dir);
+    const uint32_t* ra = runA_; const uint8_t* rg = runG_;
+    // fx.js put: a run's color at strength k (nothing for dark), a flickering color by its flame
+    auto put = [&](int i, int r, F k) {
+        const uint8_t g = rg[r];
+        if (g == 255 || !(k > 0.0f)) return;
+        if (fv && (patFlags_[g] & COLOR_FLICKER)) addFlame(v, n, i, ld(pat_[g]), F(fv[i]) * k, e1, e2);
+        else add(v, n, i, ld(pat_[g]), k);
+    };
+    auto runN = [&](int r) -> uint32_t { return (r + 1 < NR ? ra[r + 1] : runL_) - ra[r]; };
+    auto half = [&](int r) -> F { return fmaxF(h0, soft * F((int32_t)runN(r))); };
+    int lo = 0;
     for (int i = 0; i < n; i++) {
-        V3 c; uint8_t fl = COLOR_OFF;
-        if (blocks) { if (!gen.next(c, fl)) fl = COLOR_OFF; }
-        else { c = ld(pat_[pi]); fl = patFlags_[pi]; if (++pi >= patLen_) pi = 0; }
-        if (fl & COLOR_OFF) continue;
-        F sh = 1.0f;
-        if (hasSh) sh = 1.0f - shim * 0.66f * (0.5f + 0.5f * fsin(t * w * (0.6f + 0.8f * hashF(i, 5)) + hashF(i, 6) * 7.0f));
-        if (fv && (fl & COLOR_FLICKER)) addFlame(v, n, i, c, F(fv[i]) * sh, e1, e2);
-        else add(v, n, i, c, sh);
+        const F sh = hasSh ? 1.0f - shim * 0.66f * (0.5f + 0.5f * fsin(t * w * (0.6f + 0.8f * hashF(i, 5)) + hashF(i, 6) * 7.0f)) : F(1.0f);
+        const F fi = F(i), m = fabsF(fi - mid);
+        const F x = dir == OPT_center ? m - off : dir == OPT_in ? m + off : dir == OPT_rev ? fi + off : fi - off;
+        const F u = fmodF(x + base, Lf);
+        // the run u is in: lo stays put or steps to a neighbor from one light to the next, else search
+        const uint32_t ui = (uint32_t)ifloor(u);
+        if (!(ra[lo] <= ui && (lo + 1 >= NR || ra[lo + 1] > ui))) {
+            int a = 0, b = NR - 1;
+            while (a < b) { const int c = (a + b + 1) >> 1; if (ra[c] <= ui) a = c; else b = c - 1; }
+            lo = a;
+        }
+        if (!blends) { put(i, lo, sh); continue; }
+        const F hA = half(lo), aF = F((int32_t)ra[lo]), toEnd = aF + F((int32_t)runN(lo)) - u, fromStart = u - aF;
+        int B = -1; F wB = 0.0f;
+        if (toEnd <= fromStart) {
+            const int nb = lo + 1 < NR ? lo + 1 : 0; const F hB = half(nb);
+            if (toEnd < hA && hA + hB > 0.0f) { B = nb; const F q = clampF((hA - toEnd) / (hA + hB), F(0.0f), F(1.0f)); wB = q * q * (3.0f - 2.0f * q); }
+        } else {
+            const int pb = lo > 0 ? lo - 1 : NR - 1; const F hB = half(pb);
+            if (fromStart < hA && hA + hB > 0.0f) { B = pb; const F q = clampF((hB + fromStart) / (hA + hB), F(0.0f), F(1.0f)); wB = 1.0f - q * q * (3.0f - 2.0f * q); }
+        }
+        if (B < 0 || B == lo || !(wB > 0.0f)) { put(i, lo, sh); continue; }
+        const bool dk = rg[lo] == 255 || rg[B] == 255;
+        put(i, lo, sh * (dk ? perc(1.0f - wB) : 1.0f - wB));
+        const F kb = dk ? perc(wB) : wB;
+        if (kb > 0.0f) put(i, B, sh * kb);
     }
 }
 
@@ -1227,25 +1570,12 @@ void Engine::fxSpread(float tf, float dtf, Color* v) {
 void Engine::fxChase(float tf, Color* v) {
     const int n = n_, L = patLen_;
     if (!L) return;
-    const F t = tf, speed = O(speed), flip = O(flipEvery);
-    F off = flip > 0.0f ? speed * (flip - fabsF(fmodF(t, F(2.0f) * flip) - flip)) : t * speed;
-    if (ON(steps)) off = F(ifloor(off));
-    const uint8_t dir = SEL(dir);
-    if (dir == OPT_bounce) { F span = ON(bounceLen) ? O(bounceLen) : F(L * 2); off = fabsF(fmodF(off, span * 2.0f) - span); }
-    else off = fmodF(off, F(L)); // the pattern repeats every L lights; keeps x small
-    const F mid = F(n - 1) / 2.0f;
-    int32_t idx = 0, prev = 0;
+    PatMove pm; pm.init(F(tf), o_, oi_, L, n);
     for (int i = 0; i < n; i++) {
-        F fi = F(i), m = fabsF(fi - mid);
-        F x = dir == OPT_center ? m - off : dir == OPT_in ? m + off : dir == OPT_rev ? fi + off : fi - off;
-        int32_t x0 = ifloor(x);
-        F f = x - F(x0);
-        if (i == 0) idx = imod(x0, L);
-        else { idx += x0 - prev; while (idx < 0) idx += L; while (idx >= L) idx -= L; }
-        prev = x0;
-        V3 a = ld(pat_[idx]);
+        F f; const int32_t j = pm.at(i, f);
+        const V3 a = ld(pat_[j]);
         if (f < 1e-6f) add1(v, n, i, a);
-        else add1(v, n, i, mix3(a, ld(pat_[idx + 1 == L ? 0 : idx + 1]), f));
+        else add1(v, n, i, mix3(a, ld(pat_[j + 1 == L ? 0 : j + 1]), f));
     }
 }
 
@@ -1256,37 +1586,55 @@ void Engine::fxBreathe(float tf, Color* v) {
     const F t = tf, period = O(period), holdTop = O(holdTop), depth = O(depth);
     const F up = period / 2.0f, L = period + holdTop + O(holdBottom), invUp = 1.0f / up;
     const uint8_t shape = SEL(shape);
-    const bool waves = ON(waves);
-    const F kw = O(waves) * L / F(n);
-    F b = 0.0f;
+    const bool waves = ON(waves), durVar = ON(durVar);
+    // Length variety and Out of step give each light its own clock
+    const bool own = durVar || ON(outOfStep);
+    const F kw = O(waves) * L / F(n), kOut = O(outOfStep) * L, dvL2 = durVar ? varyL2(O(durVar)) : F(0.0f);
+    F k = 0.0f; // the level
     int pi = 0;
     for (int i = 0; i < n; i++) {
-        if (waves || i == 0) {
-            F tau = fmodF(waves ? t - kw * F(i) : t, L);
+        if (waves || own || i == 0) {
+            F tl = t;
+            if (own) tl = (durVar ? t / vary(hashF(i, 31), dvL2) : t) + hashF(i, 2) * kOut;
+            F tau = fmodF(waves ? tl - kw * F(i) : tl, L);
             F x = tau < up ? tau * invUp : tau < up + holdTop ? F(1.0f) : tau < up * 2.0f + holdTop ? 1.0f - (tau - up - holdTop) * invUp : F(0.0f);
-            b = 1.0f - depth + depth * ease(x, shape);
+            k = 1.0f - depth + depth * ease(x, shape);
         }
-        add(v, n, i, ld(pat_[pi]), b);
+        add(v, n, i, ld(pat_[pi]), k);
         if (++pi >= P) pi = 0;
     }
 }
 
 // ---------------------------------------------------------------- heartbeat
+namespace {
+// fx.js level(ph): the brightness at ph (0..1) through the beat. k: rest, second, gap2, sharp.
+// Sharpness 0 is a square pulse 0.07 of the beat long.
+STRAND_OUTLINE F beatLevel(F ph, const F* k) {
+    F beats[2];
+    const F at[2] = { F(0.0f), k[2] };
+    const bool square = !(k[3] > 0.0f);
+    for (int j = 0; j < 2; j++) {
+        F x = ph - at[j];
+        beats[j] = x < 0.0f ? F(0.0f) : square ? (x < 0.07f ? F(1.0f) : F(0.0f)) : x < 0.035f ? x / 0.035f : fexp(-(x - 0.035f) / k[3]);
+    }
+    return k[0] + (1.0f - k[0]) * fminF(F(1.0f), beats[0] + k[1] * beats[1]);
+}
+}
 void Engine::fxHeartbeat(float tf, Color* v) {
     const int n = n_, P = patLen_;
     if (!P) return;
-    const F t = tf, period = O(period), sharp = O(sharp);
-    const F ph = fmodF(t, period) / period;
-    F beats[2];
-    const F at[2] = { F(0.0f), O(gap2) };
-    for (int k = 0; k < 2; k++) {
-        F x = ph - at[k];
-        beats[k] = x < 0.0f ? F(0.0f) : x < 0.035f ? x / 0.035f : fexp(-(x - 0.035f) / sharp);
-    }
-    const F rest = O(rest);
-    const F b = rest + (1.0f - rest) * fminF(F(1.0f), beats[0] + O(second) * beats[1]);
+    const F t = tf, period = O(period);
+    const F beat[4] = { O(rest), O(second), O(gap2), O(sharp) };
+    // Waves and Out of step give each light its own place in the beat
+    const bool each = O(waves) > 0.0f || O(outOfStep) > 0.0f;
+    const F kw = O(waves) * period / F(n), kOut = O(outOfStep) * period;
+    F k = 0.0f;
     int pi = 0;
-    for (int i = 0; i < n; i++) { add(v, n, i, ld(pat_[pi]), b); if (++pi >= P) pi = 0; }
+    for (int i = 0; i < n; i++) {
+        if (each || i == 0) k = beatLevel(fmodF(each ? t - kw * F(i) + hashF(i, 2) * kOut : t, period) / period, beat);
+        add(v, n, i, ld(pat_[pi]), k);
+        if (++pi >= P) pi = 0;
+    }
 }
 
 // ---------------------------------------------------------------- twinkle
@@ -1336,15 +1684,22 @@ STRAND_HOT inline uint8_t twColor(const TwCfg& k, const TwBulb& b, const TwAt& a
     const uint32_t h = hash32(b.i, k.fixed ? 303 : a.c + 303);
     return k.thr ? pickThr(k.thr, k.nC, h) : (uint8_t)pickIdx(h, k.nC);
 }
-// put(): adds a color at strength kk, fading warm (blue first, red last) when cool is on
-STRAND_HOT inline void twPut(Color* v, int i, const V3& c, F kk, bool cool) {
-    if (cool) { F p1, p2; fpow2(kk, F(1.6f), F(2.4f), p1, p2); v[i].r = raw(F(v[i].r) + c.r * kk); v[i].g = raw(F(v[i].g) + c.g * p1); v[i].b = raw(F(v[i].b) + c.b * p2); }
-    else { v[i].r = raw(F(v[i].r) + c.r * kk); v[i].g = raw(F(v[i].g) + c.g * kk); v[i].b = raw(F(v[i].b) + c.b * kk); }
+// put(): adds a color at strength kk
+STRAND_HOT inline void twPut(Color* v, int i, const V3& c, F kk) {
+    v[i].r = raw(F(v[i].r) + c.r * kk); v[i].g = raw(F(v[i].g) + c.g * kk); v[i].b = raw(F(v[i].b) + c.b * kk);
 }
 } // namespace
 
+// Twinkle size z: twinkle a strand of ceil(n / z) groups (in the first lights of v), then give each light
+// its group's light, from the far end down so no group is overwritten before it is read.
 void Engine::fxTwinkle(float tf, Color* v) {
-    const int n = n_;
+    const int32_t z = iround(O(size));
+    if (z <= 1) { twinkle(tf, v, n_); return; }
+    const int m = (int)((n_ + z - 1) / z);
+    twinkle(tf, v, m);
+    for (int i = n_ - 1; i > 0; i--) v[i] = v[i / z];
+}
+void Engine::twinkle(float tf, Color* v, int n) {
     const F t = tf;
     TwCfg k;
     k.forever = o_[oi_[K_hold]] >= INF;
@@ -1359,7 +1714,6 @@ void Engine::fxTwinkle(float tf, Color* v) {
     k.N = twN_; k.nC = nC_; k.thrWild = thrWild_; k.thrOn = thrOn_;
     k.thr = cwThr_; k.cyc = cyc_; k.nCyc = nCyc_;
     const F rest = O(rest), restK = 1.0f - rest;
-    const bool cool = ON(cool);
 
     for (int i = 0; i < n; i++) {
         TwBulb b; twBulb(k, i, b);
@@ -1370,7 +1724,7 @@ void Engine::fxTwinkle(float tf, Color* v) {
             ci = twColor(k, b, a);
         } else ci = twSeq(k, i);
         F base = rest + restK * env;
-        if (base > 0.0f) twPut(v, i, ld(C_[ci]), base, cool);
+        if (base > 0.0f) twPut(v, i, ld(C_[ci]), base);
     }
 
     if (!(o_[oi_[K_burst]] > 0.0f)) return;
@@ -1409,30 +1763,9 @@ void Engine::fxTwinkle(float tf, Color* v) {
                 int i = src + side * d;
                 if (i < 0 || i >= n) continue;
                 V3 c = bcol == OPT_same ? qC : bcol == OPT_own ? ld(C_[own_[i]]) : mix3(qC, ld(C_[own_[i]]), F(d) / (reachF + 1.0f));
-                twPut(v, i, c, kq, cool);
+                twPut(v, i, c, kq);
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------- aurora
-void Engine::fxAurora(float tf, Color* v) {
-    const int n = n_, L = nC_;
-    const F t = tf, drift = O(drift), ripple = O(ripple), contrast = O(contrast);
-    const F inv = 1.0f / F(n) / O(scale);
-    const F a1 = t * 0.3f * drift, a2 = t * 0.03f * drift, a3 = t * 0.6f * ripple, a4 = t * 0.2f * ripple;
-    Bands bands; // fx.js bandPos: uneven weights widen and narrow the color bands
-    if (cw_) bands.init(w_, L, F(cwT_));
-    for (int i = 0; i < n; i++) {
-        F u = F(i) * inv;
-        F x = u * 1.2f + 0.25f * fsin(u * 5.0f + a1) + a2;
-        const F f = x - F(ifloor(x));
-        int32_t kk; F fr;
-        if (cw_) bands.at(f, kk, fr);
-        else { const F pos = f * F(L); kk = ifloor(pos); fr = pos - F(kk); }
-        V3 c = mix3(ld(C_[kk % L]), ld(C_[(kk + 1) % L]), fr);
-        F s = 0.5f + 0.5f * fsin(u * 11.0f - a3 + 2.0f * fsin(u * 3.0f + a4));
-        add(v, n, i, c, 1.0f - contrast + contrast * s * s);
     }
 }
 
@@ -1441,7 +1774,25 @@ void Engine::fxWicks(float tf, float dtf, Color* v) {
     const int n = n_;
     const float* fv = flame(tf, dtf);
     const F gm = F(gm_), red = O(redden), e1 = 1.0f + red, e2 = 1.0f + red * 2.3f;
-    for (int i = 0; i < n; i++) addFlame(v, n, i, ld(C_[pickH(hash32(i, 7))]), F(fv[i]) * gm, e1, e2);
+    const int32_t sz = iround(O(size)), w = sz < 1 ? 1 : sz;
+    const bool some = O(density) < 1.0f, pv = ON(peakVar), sv = ON(sizeVar);
+    // (Size variety only ever makes a flame smaller, so at size 1 it changes nothing)
+    if (w == 1 && !some && !pv) {
+        for (int i = 0; i < n; i++) addFlame(v, n, i, ld(C_[pickH(hash32(i, 7))]), F(fv[i]) * gm, e1, e2);
+        return;
+    }
+    // Flame size groups lights into one flame (the first light's flicker, color and draw); How many lit
+    // and Brightness variety are worked out per flame. A flame starts at light j and runs to end (Size
+    // variety: each flame's width from hash(j, 506))
+    const uint64_t lit = thrLess(o_[oi_[K_density]]); // hash(j, 41) < density
+    const F peakVar = O(peakVar), size = O(size), sizeVar = O(sizeVar);
+    for (int32_t i = 0, j = 0, end = 0; i < n; i++) {
+        if (i >= end) { j = i; end = i + (sv ? sizeOf(size, sizeVar, hashF(i, 506)) : w); }
+        if (some && !(hash32(j, 41) < lit)) continue;
+        F b = F(fv[j]) * gm;
+        if (pv) b = b * (1.0f - peakVar * hashF(j, 505));
+        addFlame(v, n, i, ld(C_[pickH(hash32(j, 7))]), b, e1, e2);
+    }
 }
 
 // ---------------------------------------------------------------- candles
@@ -1471,58 +1822,6 @@ void Engine::fxCandles(float tf, float dtf, Color* v) {
     }
 }
 
-// ---------------------------------------------------------------- trail
-void Engine::fxTrail(float tf, float dtf, Color* v) {
-    const int n = n_;
-    const F t = tf, dt = dtf, sp = O(speed), rate = 2.3f / O(tail), sparkle = O(sparkle);
-    const int32_t heads = iround(O(heads)), hs = iround(O(headSize));
-    const F skip = sparkle * 0.33f, k0 = 1.0f - sparkle * 0.5f, dtRate = -dt * rate;
-    uint16_t* b = tb_;
-    for (int i = 0; i < n; i++) {
-        if (F(rnd()) < skip) continue;
-        F k = fexp(dtRate * (k0 + sparkle * F(rnd())));
-        STRAND_CONV();
-        uint32_t K = (uint32_t)raw(k * 65536.0f);
-        uint32_t h = hash32(i, (int32_t)frame_); // dither, so slow fades still reach zero
-        uint16_t* q = b + i * 3;
-        q[0] = (uint16_t)((q[0] * K + (h & 0xFFFF)) >> 16);
-        q[1] = (uint16_t)((q[1] * K + (h >> 16)) >> 16);
-        q[2] = (uint16_t)((q[2] * K + ((h >> 8) & 0xFFFF)) >> 16);
-    }
-    const int32_t period = n + 20;
-    const F periodF = F(period);
-    const uint8_t dir = SEL(dir);
-    const bool bounce = ON(bounce), whiteHead = ON(whiteHead);
-    const F headSpread = O(headSpread);
-    for (int32_t h = 0; h < heads; h++) {
-        F offs = F(h) * periodF / F(heads) + hashF(h, 11) * headSpread * periodF;
-        F x = t * sp + offs;
-        int32_t lap = ifloor(x / periodF);
-        x = fmodF(x, periodF);
-        const bool back = dir == OPT_rev || (dir == OPT_both && (h & 1));
-        if (bounce) { F span = F(n - 1), q = fmodF(t * sp + offs * 2.0f, span * 2.0f); x = q < span ? q : span * 2.0f - q; lap = h; }
-        if (back) x = F(n - 1) - x;
-        const Color& c = C_[seqI(lap + h)];
-        const int32_t i = ifloor(x);
-        for (int32_t j = hs - 1; j >= 0; j--) {
-            int32_t at = back ? i + j : i - j;
-            if (at < 0 || at >= n) continue;
-            const Color& cc = j == 0 && whiteHead ? WHITE : c;
-            const float ch[3] = { cc.r, cc.g, cc.b };
-            for (int q = 0; q < 3; q++) {
-                F s = clampF(F(ch[q]) * 32768.0f + 0.5f, F(0.0f), F(65535.0f));
-                STRAND_CONV();
-                b[at * 3 + q] = (uint16_t)raw(s);
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) {
-        v[i].r = raw(F(v[i].r) + F((int32_t)b[i * 3]) * 3.05175781e-5f);
-        v[i].g = raw(F(v[i].g) + F((int32_t)b[i * 3 + 1]) * 3.05175781e-5f);
-        v[i].b = raw(F(v[i].b) + F((int32_t)b[i * 3 + 2]) * 3.05175781e-5f);
-    }
-}
-
 // ---------------------------------------------------------------- burst (fireworks)
 void Engine::fxBurst(float tf, float dtf, Color* v) {
     const int n = n_;
@@ -1533,30 +1832,36 @@ void Engine::fxBurst(float tf, float dtf, Color* v) {
         p.a = raw(F(n) * (0.5f + (F(rnd()) - 0.5f) * O(zone)));
         p.b = tf;
         p.c2 = ON(twoColor) ? rndPick() : p.c;
+        p.r = ON(sizeVar) ? rnd32() >> 8 : 0; // Size variety: one more draw, only when it is on
         pushKeepNewest(parts_, nParts_, capParts_, p);
     }
     uint16_t m = 0;
     for (uint16_t j = 0; j < nParts_; j++) if (t - F(parts_[j].b) < life + 0.1f) parts_[m++] = parts_[j];
     nParts_ = m;
-    const bool flash = ON(flash);
-    const F frags = O(frags), size = O(size), crackle = O(crackle);
+    const bool flash = ON(flash), sizeVar = ON(sizeVar);
+    const F frags = O(frags), size = O(size), crackle = O(crackle), sv = O(sizeVar), curve = O(fadeCurve);
+    const bool square = curve == 2.0f; // the designed fade
     const F reachDen = 1.0f / (life * 0.78f * (1.0f - 0.78f / 1.7f));
+    const int32_t fhR = iround((O(flashSize) - 1.0f) / 2.0f), fh = fhR < 0 ? 0 : fhR; // the flash's half width
+    const F fhK = 1.0f / F(fh + 1);
     const V3 W = ld(WHITE);
     for (uint16_t j = 0; j < nParts_; j++) {
         const Particle& p = parts_[j];
         const F a = t - F(p.b), x = F(p.a);
         if (flash && a < 0.22f) {
             int32_t xi = iround(x);
-            for (int32_t q = -1; q <= 1; q++) add(v, n, xi + q, W, (1.0f - a / 0.22f) * (q ? F(0.5f) : F(1.0f)));
+            const F k = 1.0f - a / 0.22f;
+            for (int32_t q = -fh; q <= fh; q++) add(v, n, xi + q, W, k * (1.0f - F(q < 0 ? -q : q) * fhK));
         }
         if (a > 0.12f) {
             const F tt = fminF(a, life * 0.78f);
             const F reach = tt * (1.0f - tt / (life * 1.7f)) * reachDen;
             F f0 = fmaxF(F(0.0f), 1.0f - a / life);
-            f0 = f0 * f0;
+            f0 = square ? f0 * f0 : fpowCold(f0, curve);
+            const F sizeP = sizeVar ? size * (1.0f - sv * (F((int32_t)p.r) * 5.96046448e-8f)) : size;
             const V3 c1 = ld(C_[p.c]), c2 = ld(C_[p.c2]);
             for (int32_t k = 1; F(k) <= frags; k++) {
-                const F d = size * (F(k) / frags) * reach;
+                const F d = sizeP * (F(k) / frags) * reach;
                 const F fade = f0 * (1.0f - crackle + crackle * F(rnd()));
                 const V3& c = k % 2 ? c1 : c2;
                 addF(v, n, x + d, c, fade);
@@ -1589,7 +1894,7 @@ void Engine::fxProcession(float tf, Color* v) {
     const uint8_t style = SEL(style);
     if (style == OPT_wipe || style == OPT_center) {
         if (fade == 0.0f) { V3 c = rawQ > 0.0f ? b : a; for (int i = 0; i < n; i++) add1(v, n, i, c); return; }
-        const F e = fmaxF(F(0.5f), O(edge)) / F(n), invE = 1.0f / e, qe = q * (1.0f + e);
+        const F e = O(edge) > 0.0f ? fmaxF(F(0.5f), O(edge)) / F(n) : F(1e-6f), invE = 1.0f / e, qe = q * (1.0f + e); // Edge 0: a hard edge
         const F mid = F(n - 1) / 2.0f, invHalf = 1.0f / (F(n) / 2.0f), invN = 1.0f / F(n);
         for (int i = 0; i < n; i++) {
             F pos = style == OPT_center ? fabsF(F(i) - mid) * invHalf : F(i) * invN;
@@ -1599,7 +1904,10 @@ void Engine::fxProcession(float tf, Color* v) {
     }
     V3 c;
     if (style == OPT_cut || fade == 0.0f) c = rawQ > 0.0f ? b : a;
-    else if (style == OPT_dark) c = q < 0.5f ? scale3(a, perc(1.0f - q * 2.0f)) : scale3(b, perc(q * 2.0f - 1.0f));
+    else if (style == OPT_dark) {
+        const F lv = perc(q < 0.5f ? 1.0f - q * 2.0f : q * 2.0f - 1.0f);
+        c = scale3(q < 0.5f ? a : b, lv);
+    }
     else c = mix3(a, b, q);
     for (int i = 0; i < n; i++) add1(v, n, i, c);
 }
@@ -1621,46 +1929,20 @@ void Engine::fxWipe(float tf, float dtf, Color* v) {
     const bool forever = o_[oi_[K_pause]] >= INF;
     const F fillT = F(n) / sp, L = forever ? F(INF) : fillT + O(pause), edge = O(edge);
     const int32_t step = forever ? 0 : ifloor(t / L);
-    const F p = fminF(F(n) + edge, (t - F(step) * L) * sp);
-    const V3 nu = ld(C_[seqI(step + 1)]), old = ld(C_[seqI(step)]);
+    // Brush pace eases the brush's way along the strand and its edge
+    const uint8_t shape = SEL(shape);
+    const F way = F(n) + edge, done = (t - F(step) * L) * sp;
+    const F p = shape == OPT_even ? fminF(way, done) : way * ease(fminF(F(1.0f), done / way), shape);
+    // Clear to dark: every other fill paints dark (step 0 clears the first color, step 1 brings in the second)
+    const bool clear = ON(clear);
+    auto at = [&](int32_t j) { return !clear ? ld(C_[seqI(j)]) : (j & 1) ? v3(0.0f, 0.0f, 0.0f) : ld(C_[seqI(j / 2)]); };
+    const V3 nu = at(step + 1), old = at(step);
     const F invE = 1.0f / fmaxF(F(0.001f), edge), mid = F(n - 1) / 2.0f;
     const uint8_t style = SEL(style);
     const bool flipSide = (step & 1) && style == OPT_ends;
     for (int i = 0; i < n; i++) {
         F pos = style == OPT_center ? fabsF(F(i) - mid) * 2.0f : flipSide ? F(n - 1 - i) : F(i);
         add1(v, n, i, mix3(old, nu, clampF((p - pos) * invE, F(0.0f), F(1.0f))));
-    }
-}
-
-// ---------------------------------------------------------------- eyes
-void Engine::fxEyes(float tf, float dtf, Color* v) {
-    const int n = n_;
-    const F t = tf, dt = dtf, count = O(count);
-    const int32_t sz = iround(O(size)), gap = iround(O(gap));
-    const bool forever = o_[oi_[K_life]] >= INF;
-    if (nEyes_ < capEyes_ && F(rnd()) < dt * 1.2f * count) {
-        Eye e;
-        e.life = forever ? INF : raw(O(life) * (0.6f + 0.8f * F(rnd())));
-        int32_t room = n - gap - sz * 2;
-        e.x = (int16_t)rndIdx((uint32_t)(room < 1 ? 1 : room));
-        e.t0 = tf;
-        e.p = rnd();
-        e.c = rndPick();
-        eyes_[nEyes_++] = e;
-    }
-    uint16_t m = 0;
-    for (uint16_t j = 0; j < nEyes_; j++) if (t - F(eyes_[j].t0) < F(eyes_[j].life)) eyes_[m++] = eyes_[j];
-    nEyes_ = m;
-    const F per = O(blinkEvery), fadeIn = O(fadeIn), invFade = 1.0f / fadeIn, blinkLen = fminF(F(0.18f), per / 3.0f);
-    const bool blinks = per < INF;
-    for (uint16_t j = 0; j < nEyes_; j++) {
-        const Eye& e = eyes_[j];
-        const F a = t - F(e.t0);
-        const bool blinking = blinks && a > fadeIn && fmodF(a + F(e.p) * per, per) < blinkLen;
-        if (blinking) continue; // env 0 adds nothing
-        const F env = clampF(fminF(a * invFade, (F(e.life) - a) * invFade), F(0.0f), F(1.0f));
-        const V3 c = ld(C_[e.c]);
-        for (int32_t q = 0; q < sz; q++) { add(v, n, e.x + q, c, env); add(v, n, e.x + sz + gap + q, c, env); }
     }
 }
 
@@ -1677,17 +1959,25 @@ void Engine::fxSnow(float tf, float dtf, Color* v) {
     if (ON(gust) && F(rnd()) < dt * O(gust) / 60.0f) { snowGt_ = tf; snowGd_ = F(rnd()) < 0.5f ? -1.0f : 1.0f; snowHasGt_ = true; }
     const F g = snowHasGt_ ? fexp(-(t - F(snowGt_)) / 1.2f) * fmaxF(F(6.0f), drift * 6.0f) * F(snowGd_) : F(0.0f);
     const F w = F(TWO_PI_F) / O(twCycle), tw = O(tw), tw0 = 1.0f - tw;
+    const F gw = g + O(wind); // Steady wind
     const int32_t size = iround(O(size));
     const int32_t salt = (int32_t)flakeSalt_;
+    const bool pv = ON(peakVar), sv = ON(sizeVar);
+    const F peakVar = O(peakVar), sizeVar = O(sizeVar), sizeF = O(size);
     for (uint16_t k = 0; k < nFlakes_; k++) {
         // fx.js draws these four from Math.random when the flakes are made; here they come from a hash
         const uint32_t h = hash32(k, salt);
         const F vel = ((h & 1) ? F(-1.0f) : F(1.0f)) * (0.4f + hashF(k, salt + 1) * 1.2f);
         const F ph = hashF(k, salt + 2) * 7.0f, r = 0.7f + hashF(k, salt + 3) * 0.6f;
-        F x = F(flakes_[k]) + (vel * drift + g) * dt;
+        F x = F(flakes_[k]) + (vel * drift + gw) * dt;
         if (x >= nF || x < 0.0f) x = fmodF(x, nF);
         flakes_[k] = raw(x);
-        addW(v, n, x, ld(C_[seqI(k)]), tw0 + tw * (0.5f + 0.5f * fsin(t * w * r + ph)), size);
+        // Size and Brightness variety are fixed per flake (fx.js too takes them from hash(k, ...))
+        F b = tw0 + tw * (0.5f + 0.5f * fsin(t * w * r + ph));
+        if (pv) b = b * (1.0f - peakVar * hashF(k, 505));
+        int32_t sz = size;
+        if (sv) { sz = iround(sizeF * (1.0f - sizeVar * hashF(k, 506))); if (sz < 1) sz = 1; }
+        addW(v, n, x, ld(C_[seqI(k)]), b, sz);
     }
 }
 
@@ -1697,6 +1987,8 @@ void Engine::fxDrip(float tf, Color* v) {
     const F t = tf, every = O(every);
     if (!hasNx_ || t > F(nx_) || F(nx_) - t > every * 2.0f) {
         Drop d; d.t0 = tf; d.c = ON(cycle) ? seqI((int32_t)(dripK_++ & 0x7FFFFFFFu)) : 0;
+        // Drop size, with Size variety's share (one more draw, only when it is on, before the next drop's time)
+        d.dz = (uint8_t)sizeOf(O(size), O(sizeVar), ON(sizeVar) ? F(rnd()) : F(0.0f));
         pushKeepNewest(drops_, nDrops_, capDrops_, d);
         nx_ = raw(t + every * (0.6f + 0.8f * F(rnd()))); hasNx_ = true;
     }
@@ -1709,11 +2001,22 @@ void Engine::fxDrip(float tf, Color* v) {
         const Drop d = drops_[j];
         const F a = t - F(d.t0);
         const V3 c = ld(C_[d.c]);
-        if (a < sw) { add(v, n, 0, c, a / sw); add(v, n, 1, c, a / sw / 2.0f); drops_[m++] = d; continue; }
+        const int32_t dz = d.dz;
+        if (a < sw) {
+            // it swells at the top over its first dz lights, half as bright on the light after them
+            for (int32_t q = 0; q < dz; q++) add(v, n, q, c, a / sw);
+            add(v, n, dz, c, a / sw / 2.0f);
+            drops_[m++] = d; continue;
+        }
         const F fa = a - sw, x = 0.5f * g * fa * fa;
         if (x >= lastX) { if (splash) pushKeepNewest(splash_, nSplash_, capSplash_, tf); continue; }
         const F stretch = 1.0f + x / 20.0f;
-        for (int32_t q = 0; q < tr; q++) addF(v, n, fmaxF(F(0.0f), x - F(q) * stretch), c, 1.0f - F(q) * invTr * 0.85f);
+        // the drop's dz lights at full, then its trail
+        for (int32_t q = 1; q < dz; q++) addF(v, n, fmaxF(F(0.0f), x - F(q)), c, F(1.0f));
+        const F xt = x - F(dz - 1);
+        for (int32_t q = 0; q < tr; q++) {
+            addF(v, n, fmaxF(F(0.0f), xt - F(q) * stretch), c, 1.0f - F(q) * invTr * 0.85f);
+        }
         drops_[m++] = d;
     }
     nDrops_ = m;
@@ -1721,9 +2024,11 @@ void Engine::fxDrip(float tf, Color* v) {
     for (uint16_t j = 0; j < nSplash_; j++) if (t - F(splash_[j]) < 0.5f) splash_[m++] = splash_[j];
     nSplash_ = m;
     const V3 W = ld(WHITE);
+    const int32_t sszR = iround(O(splashSize)), ssz = sszR < 1 ? 1 : sszR; // Splash size
+    const F sk = 0.9f / F(ssz);
     for (uint16_t j = 0; j < nSplash_; j++) {
         const F k = 1.0f - (t - F(splash_[j])) / 0.5f;
-        for (int32_t q = 0; q < 3; q++) add(v, n, n - 1 - q, W, k * (1.0f - F(q) * 0.3f));
+        for (int32_t q = 0; q < ssz; q++) add(v, n, n - 1 - q, W, k * (1.0f - F(q) * sk));
     }
 }
 
@@ -1748,7 +2053,8 @@ void Engine::fxFire(float dtf, Color* v) {
     acc_ = raw(acc);
     const Color* ramp; Color own[5];
     int R2;
-    if (nC_ >= 3) {
+    const uint8_t colors = SEL(colors); // auto: the palette when it has three or more colors
+    if (colors == OPT_palette || (colors != OPT_fire && nC_ >= 3)) {
         own[0] = FIRE_RAMP[0];
         int c = nC_ < 4 ? nC_ : 4;
         for (int i = 0; i < c; i++) own[i + 1] = C_[i];
@@ -1786,7 +2092,7 @@ void Engine::fxRipple(float tf, float dtf, Color* v) {
     const int n = n_;
     const F t = tf, life = O(life);
     if (F(rnd()) < F(dtf) * O(rate)) {
-        Particle p; p.a = raw(F(rnd()) * F(n)); p.b = tf; p.c = rndPick(); p.c2 = p.c;
+        Particle p; p.a = raw(F(rnd()) * F(n)); p.b = tf; p.c = rndPick(); p.c2 = p.c; p.r = 0;
         pushKeepNewest(parts_, nParts_, capParts_, p);
     }
     uint16_t m = 0;
@@ -1835,7 +2141,7 @@ void Engine::fxPopcorn(float dtf, Color* v) {
     if (F(rnd()) < dt * O(rate)) {
         Particle p; p.a = 0.0f;
         p.b = raw((0.6f + F(rnd()) * 0.6f) * fsqrt(O(height)) * fsqrt(F(2.0f) * nF * 1.6f * nF));
-        p.c = rndPick(); p.c2 = p.c;
+        p.c = rndPick(); p.c2 = p.c; p.r = 0;
         pushKeepNewest(parts_, nParts_, capParts_, p);
     }
     uint16_t m = 0;
@@ -1851,11 +2157,19 @@ void Engine::fxPopcorn(float dtf, Color* v) {
 }
 
 // ---------------------------------------------------------------- fireflies
-// Per-light fireflies: dark, rising, falling. A glowing one sometimes moves to a dark neighbor: its light
-// fades across from one to the other.
-// m: bits 0..23 the peak's random bits, 24..25 the state, 26..29 the color. Bit 30 on a glowing fly: it is
-// on its way to a neighbor, bit 31 saying which (set = the next light). Bit 30 on a dark light: it is held
-// for a fly that is coming, and its r is how far along that fly is (fx.js hop, held and h).
+// Per-light fireflies: dark, rising, holding at the peak (Stay lit), falling. A glowing one sometimes moves
+// to a dark neighbor: its light fades across from one to the other.
+// m: bits 0..23 the peak's random bits, 24..25 the state (0 dark, 1 rising, 2 falling, 3 holding, its r then
+// the time left), 26..29 the color. Bit 30 on a glowing fly: it is on its way to a neighbor, bit 31 saying
+// which (set = the next light). Bit 30 on a dark light: it is held for a fly that is coming, and its r is how
+// far along that fly is (fx.js hop, held and h).
+// Size variety's share (fx.js f.sf) shares bits 0..23 with the peak: all 24 when Brightness variety is off
+// (the peak is then 1 whatever they hold), else the top 12 bits of each (the peak in 12..23, the share in 0..11,
+// each read back at the middle of its step: off by 2^-13 at most).
+// Travel variety's pace (fx.js f.dv) is a float a light after the lights, there only when it is on (it has to
+// be the whole draw: the pace sets the chance of a move, so a rounded one soon draws in a different order).
+// Keep heading's direction (fx.js f.dir) is bit 31 of a glowing fly that isn't moving (set = the next light):
+// while it moves its direction is the move's, which is what fx.js sets f.dir to.
 namespace {
 const uint32_t FLY_ST = 3u << 24, FLY_MOVE = 1u << 30, FLY_NEXT = 1u << 31;
 const float FLY_GLIDE = 0.6f, FLY_GLIDE_SHARE = 0.5f, FLY_ARRIVED = 0.9999f; // fx.js
@@ -1863,30 +2177,55 @@ const float FLY_GLIDE = 0.6f, FLY_GLIDE_SHARE = 0.5f, FLY_ARRIVED = 0.9999f; // 
 void Engine::fxFireflies(float dtf, Color* v) {
     const int n = n_;
     const F dt = dtf, rise = O(rise), fade = O(fade), peakVar = O(peakVar), drift = O(drift);
-    const F wake = 1.0f - fexp(-dt * 0.42f * O(count)), hop = dt * drift;
+    // Bigger fireflies wake less often (Firefly size), so about as much of the strand glows
+    const F size = O(size);
+    const bool big = size > 1.0f;
+    const F wake = 1.0f - fexp(big ? -dt * 0.42f * O(count) / size : -dt * 0.42f * O(count)), hop = dt * drift;
+    const bool sv = ON(sizeVar), pv = ON(peakVar), split = sv && pv;
+    const uint32_t pkMask = split ? 0xFFF000u : 0xFFFFFFu, pkHalf = split ? 0x800u : 0u; // the peak's bits in m
     const F glide = dt / (drift * FLY_GLIDE > FLY_GLIDE_SHARE ? F(FLY_GLIDE_SHARE) / drift : F(FLY_GLIDE));
+    const F hold = O(hold);
+    const bool holds = hold > 0.0f, fixed = ON(fixed);
     Firefly* ff = ff_;
+    const F driftVar = O(driftVar), heading = O(heading);
+    const bool keep = heading != 0.0f;
+    float* dvs = driftVar != 0.0f ? (float*)(ff + n) : 0; // Travel variety: each light's pace (configure)
     for (int i = 0; i < n; i++) {
         Firefly& f = ff[i];
         uint32_t st = (f.m >> 24) & 3u;
         if (st == 0) {
             if (!(f.m & FLY_MOVE) && F(rnd()) < wake) {
-                const uint32_t c = rndPick();
+                const uint32_t c = fixed ? pickH(hash32(i, 303)) : rndPick(); // Each light keeps its color: no draw
                 const uint32_t pr = rnd32() >> 8; // Math.random() for the peak, kept as its 24 bits
                 const F pk = 1.0f - peakVar * (F((int32_t)pr) * 5.96046448e-8f);
                 f.r = raw(pk / (rise * (0.5f + F(rnd()))));
                 st = 1;
-                f.m = pr | (st << 24) | (c << 26);
+                uint32_t bits = pr;
+                if (sv) { const uint32_t sf = rnd32() >> 8; bits = split ? (pr & 0xFFF000u) | (sf >> 12) : sf; } // Size variety: one more draw, only when it is on
+                f.m = bits | (st << 24) | (c << 26);
+                // Travel variety and Keep heading: a draw each, only when they are on
+                if (dvs) dvs[i] = raw(fpow(F(4.0f), driftVar * (2.0f * F(rnd()) - 1.0f)));
+                if (keep && !(F(rnd()) < 0.5f)) f.m |= FLY_NEXT;
             }
         } else if (st == 1) {
-            const F pk = 1.0f - peakVar * (F((int32_t)(f.m & 0xFFFFFFu)) * 5.96046448e-8f);
+            const F pk = 1.0f - peakVar * (F((int32_t)((f.m & pkMask) | pkHalf)) * 5.96046448e-8f);
             F b = F(f.b) + F(f.r) * dt;
             if (b >= pk) {
-                b = pk; st = 2;
-                f.r = raw(pk / (fade * (0.4f + 1.2f * F(rnd()))));
+                b = pk;
+                // Stay lit: hold at the peak (state 3) for hold * 0.5..1.5 (r: the time left), then fade
+                if (holds) { st = 3; f.r = raw(hold * (0.5f + F(rnd()))); }
+                else { st = 2; f.r = raw(pk / (fade * (0.4f + 1.2f * F(rnd())))); }
                 f.m = (f.m & ~FLY_ST) | (st << 24);
             }
             f.b = raw(b);
+        } else if (st == 3) {
+            const F r = F(f.r) - dt;
+            if (r <= 0.0f) {
+                const F pk = 1.0f - peakVar * (F((int32_t)((f.m & pkMask) | pkHalf)) * 5.96046448e-8f);
+                st = 2;
+                f.r = raw(pk / (fade * (0.4f + 1.2f * F(rnd()))));
+                f.m = (f.m & ~FLY_ST) | (st << 24);
+            } else f.r = raw(r);
         } else {
             F b = F(f.b) - F(f.r) * dt;
             if (b <= 0.0f) {
@@ -1903,136 +2242,86 @@ void Engine::fxFireflies(float dtf, Color* v) {
         if (f.m & FLY_MOVE) {
             const int j = i + ((f.m & FLY_NEXT) ? 1 : -1);
             Firefly& g = ff[j];
-            const F h = F(g.r) + glide;
+            F gl = glide;
+            if (dvs && dvs[i] != 1.0f) { const F dd = drift * F(dvs[i]); gl = dt / (dd * FLY_GLIDE > FLY_GLIDE_SHARE ? F(FLY_GLIDE_SHARE) / dd : F(FLY_GLIDE)); } // its own pace
+            const F h = F(g.r) + gl;
             g.r = raw(h);
             if (h >= FLY_ARRIVED) {
                 // it has arrived; as in fx.js, one that moved forward skips its new light, so it isn't stepped twice
                 g.r = 0.0f; g.m &= ~FLY_MOVE;
-                f.m &= ~(FLY_MOVE | FLY_NEXT);
+                f.m &= keep ? ~FLY_MOVE : ~(FLY_MOVE | FLY_NEXT); // Keep heading: it keeps the way it moved
                 const Firefly tmp = ff[i]; ff[i] = ff[j]; ff[j] = tmp;
+                if (dvs) { const float d = dvs[i]; dvs[i] = dvs[j]; dvs[j] = d; }
                 if (j > i) i++;
             }
-        } else if (F(rnd()) < hop) {
-            const int j = i + (F(rnd()) < 0.5f ? -1 : 1);
+        } else if (F(rnd()) < (dvs ? hop * F(dvs[i]) : hop)) {
+            // Keep heading repeats its last move (bit 31) that share of the time, and turns it around at the ends
+            const int d = keep && F(rnd()) < heading ? ((f.m & FLY_NEXT) ? 1 : -1) : F(rnd()) < 0.5f ? -1 : 1, j = i + d;
             if (j >= 0 && j < n && !(ff[j].m & (FLY_ST | FLY_MOVE))) {
-                f.m |= FLY_MOVE | (j > i ? FLY_NEXT : 0u);
+                f.m = (f.m & ~FLY_NEXT) | FLY_MOVE | (d > 0 ? FLY_NEXT : 0u);
                 ff[j].m |= FLY_MOVE; ff[j].r = 0.0f;
-            }
+            } else if (keep && (j < 0 || j >= n)) f.m = d < 0 ? f.m | FLY_NEXT : f.m & ~FLY_NEXT;
         }
     }
+    const F curve = O(fadeCurve);
+    const bool shaped = curve != 1.0f;
+    // Firefly size: a glow centered on its light (addGlow, out of line); Size variety shrinks it, by a
+    // share fixed at waking
+    const F sizeVar = O(sizeVar), soft = O(soft);
     for (int i = 0; i < n; i++) {
         const Firefly& f = ff[i];
         const F b = F(f.b);
         if (!(b > 0.0f)) continue;
         const V3 c = ld(C_[(f.m >> 26) & 15u]);
-        if (!(f.m & FLY_MOVE)) { add(v, n, i, c, perc(b)); continue; }
+        F k;
+        if (shaped && (f.m & FLY_ST) == (2u << 24)) { // Fade tail reshapes the fade between the peak and dark
+            const F pk = 1.0f - peakVar * (F((int32_t)((f.m & pkMask) | pkHalf)) * 5.96046448e-8f);
+            k = perc(pk * fpowCold(b / pk, curve));
+        } else k = perc(b);
+        bool glow = false;
+        F z = size;
+        if (big) {
+            if (sv) z = fmaxF(F(1.0f), size * (1.0f - sizeVar * (F((int32_t)(split ? ((f.m & 0xFFFu) << 12) | 0x800u : f.m & 0xFFFFFFu)) * 5.96046448e-8f)));
+            glow = z > 1.0f;
+        }
+        if (!(f.m & FLY_MOVE)) { if (glow) addGlow(v, n, i, c, k, z, soft); else add(v, n, i, c, k); continue; }
         // on its way: its light is shared between the two, easing from one to the other
         const int j = i + ((f.m & FLY_NEXT) ? 1 : -1);
-        const F h = F(ff[j].r), e = h * h * (3.0f - 2.0f * h), k = perc(b);
+        const F h = F(ff[j].r), e = h * h * (3.0f - 2.0f * h);
+        if (glow) { addGlow(v, n, i, c, k * (1.0f - e), z, soft); addGlow(v, n, j, c, k * e, z, soft); continue; }
         add(v, n, i, c, k * (1.0f - e));
         add(v, n, j, c, k * e);
     }
 }
 
-// ---------------------------------------------------------------- wander
-// Wander Blends: the palette slides along the strand; each light reads it at its own offset and
-// eases toward that color. The offset s.sh is kept as an integer and a fraction.
-void Engine::fxWander(float dtf, Color* v) {
-    const int n = n_, L = nC_;
-    const F dt = dtf, STEP = WALK_STEP, r = O(restless) * 2.5f;
-    if (!wInit_) {
-        const F sh = F(rnd()) * 256.0f; // exact: 24 random bits times 256
-        const int32_t si = ifloor(sh);
-        wShI_ = (uint8_t)si; wShF_ = raw(sh - F(si));
-        wWr_ = 6.0f; wAcc_ = 0.0f; w0_ = true; wInit_ = true;
-        for (int j = 0; j < L; j++) { wCur_[j] = C_[j]; wTo_[j] = (uint8_t)j; }
-        if (wWw_) for (int j = 0; j < L; j++) wWw_[j] = w_[j]; // s.ww; s.wwTo[j] is w_[wTo_[j]]
-    }
-    F acc = fminF(F(wAcc_) + dt, F(0.5f));
-    if (acc >= STEP) {
-        const F kWr = 0.5f * r * F(WALK_D), kWo = 3.0f * r * F(WALK_D);
-        const bool swaps = o_[oi_[K_swapEvery]] < INF && L > 1;
-        const F swapP = STEP / O(swapEvery);
-        const F K = 0.0334462114f; // 1 - .96 ** d
-        while (acc >= STEP) {
-            acc -= STEP;
-            if (r > 0.0f) {
-                wWr_ = raw(clampF(F(wWr_) + (F(rnd()) - 0.5f) * kWr, F(2.0f), F(12.0f)));
-                for (int i = 0; i < n; i++) wo_[i] = raw(clampF(F(wo_[i]) + (F(rnd()) - 0.5f) * kWo, F(-40.0f), F(40.0f)));
-            }
-            if (swaps && F(rnd()) < swapP) {
-                const uint32_t a = rndIdx((uint32_t)L), z = rndIdx((uint32_t)L);
-                const uint8_t tmp = wTo_[a]; wTo_[a] = wTo_[z]; wTo_[z] = tmp;
-            }
-            for (int j = 0; j < L; j++) {
-                const Color& to = C_[wTo_[j]];
-                Color& c = wCur_[j];
-                c.r = raw(F(c.r) + (F(to.r) - F(c.r)) * K);
-                c.g = raw(F(c.g) + (F(to.g) - F(c.g)) * K);
-                c.b = raw(F(c.b) + (F(to.b) - F(c.b)) * K);
-            }
-            // weights travel with their colors when two colors trade places
-            if (wWw_) for (int j = 0; j < L; j++) wWw_[j] = raw(F(wWw_[j]) + (F(w_[wTo_[j]]) - F(wWw_[j])) * K);
-        }
-    }
-    wAcc_ = raw(acc);
-    // s.sh = mod(s.sh + 1000 / 256 * s.wr * o.drift * dt, 256)
-    F sf = F(wShF_) + 3.90625f * F(wWr_) * O(drift) * dt;
-    const int32_t carry = ifloor(sf);
-    sf = sf - F(carry);
-    if (sf >= 1.0f) sf = F(0.0f); // a fraction that rounded up to 1
-    wShF_ = raw(sf);
-    wShI_ = (uint8_t)imod((int32_t)wShI_ + carry, 256);
-    const F shI = F((int32_t)wShI_), per = 3.0f / O(stretch), scramble = O(scramble), LF = F(L);
-    const F kk = w0_ || !(o_[oi_[K_smooth]] > 0.0f) ? F(1.0f) : 1.0f - fexp(-dt / O(smooth));
-    w0_ = false;
-    // the smoothed colors are uint16 (1 = 32768); each frame moves them kk of the way, kk as a
-    // 32-bit fraction, with dithered rounding so slow blends don't stall
-    const bool snap = !(kk < 1.0f);
-    uint32_t kq = 0;
-    if (!snap) { STRAND_CONV(); kq = (uint32_t)raw(kk * 4294967296.0f); }
-    const F kPos = LF * 0.00390625f; // idx / 256 * L
-    Bands bands; // fx.js bandPosW over the eased weights s.ww
-    if (wWw_) {
-        F wT = 0.0f;
-        for (int j = 0; j < L; j++) wT = wT + F(wWw_[j]);
-        bands.init(wWw_, L, wT);
-    }
-    uint8_t qw[16];
-    for (int j = 0; j < 16; j++) qw[j] = quadwave8((uint32_t)((j + 1) * 16) & 255u); // ((i + 1) * 16) & 255 repeats every 16 lights
-    for (int i = 0; i < n; i++) {
-        const F x = shI + F(i) * per + scramble * F((int32_t)qw[i & 15]) + F(iround(F(wo_[i])));
-        F idx = x - 256.0f * F(ifloor(x * 0.00390625f)); // mod(x, 256); x / 256 is exact as a multiply
-        if (idx < 0.0f) idx += 256.0f;
-        if (idx >= 256.0f) idx -= 256.0f;
-        int32_t a; F fr;
-        if (wWw_) bands.at(idx * 0.00390625f, a, fr);
-        else { const F pos = idx * kPos; a = ifloor(pos); fr = pos - F(a); }
-        const V3 c = mix3(ld(wCur_[imod(a, L)]), ld(wCur_[imod(a + 1, L)]), fr);
-        const uint32_t h = hash32(i, (int32_t)(frame_ ^ 0x27d4eb2fu));
-        const uint32_t dith[3] = { h, (h << 11) | (h >> 21), (h << 22) | (h >> 10) };
-        const F ch[3] = { c.r, c.g, c.b };
-        float* out = &v[i].r;
-        for (int q = 0; q < 3; q++) {
-            STRAND_CONV();
-            const int32_t cq = (int32_t)raw(clampF(ch[q] * 32768.0f + 0.5f, F(0.0f), F(65535.0f)));
-            uint16_t& w = wb_[i * 3 + q];
-            int32_t nw = cq;
-            if (!snap) nw = (int32_t)w + (int32_t)(((int64_t)(cq - (int32_t)w) * kq + dith[q]) >> 32);
-            w = (uint16_t)nw;
-            out[q] = raw(F(out[q]) + F(nw) * 3.05175781e-5f);
-        }
+// ---------------------------------------------------------------- embers
+namespace {
+// fx.js embers' spark tail: lights k - 1 .. k - z + 1 (not below 0) at h * (1 - j / z * .5), as heat
+// (the most of what is there and this), in the output's red channel at their output positions
+STRAND_OUTLINE void stampTail(Color* v, int n, int32_t k, F h, int32_t z, bool rev) {
+    const F zF = F(z);
+    for (int32_t j = 1; j < z && k - j >= 0; j++) {
+        const F x = h * (1.0f - F(j) / zF * 0.5f);
+        float& hr = v[rev ? n - 1 - (k - j) : k - j].r;
+        if (x > F(hr)) hr = raw(x);
     }
 }
-
-// ---------------------------------------------------------------- embers
+}
 // Sparks thrown from a flickering bed; each cools as it travels. Simulated in fixed 1/20 s steps.
+// Spark size: a spark lights its head and a tail dimming to half behind it. With Size variety each
+// spark's size is worked out when it is thrown and kept in a byte after the list (mz).
 void Engine::fxEmbers(float dtf, Color* v) {
     const int n = n_;
     const F STEP = WALK_STEP, nF = F(n);
+    const bool sv = ON(sizeVar);
+    uint8_t* mz = sv ? (uint8_t*)(motes_ + capMotes_) : 0;
     F acc = fminF(F(eAcc_) + F(dtf), F(0.5f));
     if (acc >= STEP) {
         const F cool = fexp(-STEP / O(life));
+        // Spark reach: heat falls with distance instead of time (rl = reach * n / 2.65), so a spark goes out
+        // about reach * n lights along
+        const bool reach = ON(reach);
+        const F invRl = reach ? 2.65f / (O(reach) * nF) : F(0.0f);
         // step * rate. rate / 20 rounds correctly, so its ceiling (the number of spawn tries) is
         // always fx.js's, even when step * rate is a whole number
         const F q0 = O(rate) / 20.0f;
@@ -2046,6 +2335,7 @@ void Engine::fxEmbers(float dtf, Color* v) {
                     p.x = raw(F(rnd()) * 2.0f);
                     p.u = raw(0.12f + F(rnd()) * 0.35f);
                     p.h = raw(0.7f + F(rnd()) * 0.3f);
+                    if (mz) mz[nMotes_] = (uint8_t)sizeOf(O(size), O(sizeVar), F(rnd())); // Size variety: one more draw, only when it is on
                     motes_[nMotes_++] = p;
                 }
             }
@@ -2056,10 +2346,12 @@ void Engine::fxEmbers(float dtf, Color* v) {
             uint16_t m = 0;
             for (uint16_t j = 0; j < nMotes_; j++) {
                 Mote p = motes_[j];
-                p.x = raw(F(p.x) + F(p.u) * kx);
+                const F dx = F(p.u) * kx;
+                p.x = raw(F(p.x) + dx);
                 p.u = raw(fmaxF(F(0.05f), F(p.u) * M + (F(rnd()) - 0.5f) * kU));
-                p.h = raw(F(p.h) * cool);
+                p.h = raw(F(p.h) * (reach ? fexp(-dx * invRl) : cool));
                 if (F(p.h) <= 0.06f || F(p.x) >= nF) continue;
+                if (mz) mz[m] = mz[j];
                 motes_[m++] = p;
             }
             nMotes_ = m;
@@ -2069,11 +2361,14 @@ void Engine::fxEmbers(float dtf, Color* v) {
     // fx.js's heat map after the last step, built in the output's red channel at each light's output position
     const bool rev = ON(reverse);
     for (uint16_t i = 0; i < eBedN_; i++) v[rev ? n - 1 - i : i].r = raw(F((int32_t)eBed_[i]) * 1.52590219e-5f);
+    const int32_t z0 = sizeOf(O(size), F(0.0f), F(0.0f));
     for (uint16_t j = 0; j < nMotes_; j++) {
         const int32_t k = ifloor(F(motes_[j].x));
         if (k < 0 || k >= n) continue;
         float& hr = v[rev ? n - 1 - k : k].r;
         if (F(motes_[j].h) > F(hr)) hr = motes_[j].h;
+        const int32_t z = mz ? mz[j] : z0;
+        if (z > 1) stampTail(v, n, k, F(motes_[j].h), z, rev);
     }
     const Color* ramp; Color own[5];
     int R2;
@@ -2099,9 +2394,13 @@ void Engine::fxRain(float dtf, Color* v) {
     const int n = n_;
     const F dt = dtf, nF = F(n), Lw = nF / 40.0f, g = O(gravity);
     const F vmax = F(70.0f / 3.0f) * Lw * g, acc = F(100.0f / 9.0f) * Lw * g * g;
-    const int32_t pool = rPool_;
+    const int32_t pool = rPool_, szR = iround(O(size)), sz = szR < 1 ? 1 : szR; // Drop size
+    const bool pv = ON(peakVar), sv = ON(sizeVar);
+    const F peakVar = O(peakVar);
     if (F(rnd()) < dt * O(rate) && nParts_ < capParts_) {
         Particle p; p.a = 0.0f; p.b = raw(F(10.0f / 3.0f) * Lw * g); p.c = rndPick(); p.c2 = p.c;
+        p.r = pv ? rnd32() >> 8 : 0; // Brightness variety: one more draw, only when it is on
+        if (sv) p.r = (p.r & ~31u) | (uint32_t)(sizeOf(F(sz), O(sizeVar), F(rnd())) - 1); // Size variety: the same, after it
         parts_[nParts_++] = p;
     }
     // streaks fade: uint16 (1 = 65535) with dithered rounding, so slow fades still reach zero
@@ -2122,9 +2421,14 @@ void Engine::fxRain(float dtf, Color* v) {
         d.a = raw(x);
         int32_t e = ifloor(x);
         if (e > n - 1) e = n - 1;
-        for (int32_t i = ifloor(x0); i <= e; i++) { rb_[i] = 65535; rc_[i] = d.c; }
+        // its brightness (1 = 65535), and a drop of Drop size lights also covers the lights just behind its head
+        const F pk = pv ? 1.0f - peakVar * (F((int32_t)(sv ? (d.r & ~31u) | 16u : d.r)) * 5.96046448e-8f) : F(1.0f);
+        uint16_t pk16 = 65535;
+        if (pv) { STRAND_CONV(); pk16 = (uint16_t)raw(pk * 65535.0f + 0.5f); }
+        int32_t i0 = ifloor(x0) - (sv ? (int32_t)(d.r & 31u) + 1 : sz) + 1;
+        for (int32_t i = i0 < 0 ? 0 : i0; i <= e; i++) { rb_[i] = pk16; rc_[i] = d.c; }
         if (x < nF) { parts_[m++] = d; continue; }
-        if (pool > 0) { rPl_ = 1.0f; rPc_ = d.c; }
+        if (pool > 0) { rPl_ = raw(pk); rPc_ = d.c; }
     }
     nParts_ = m;
     for (int i = 0; i < n; i++) if (rb_[i]) add(v, n, i, ld(C_[rc_[i]]), perc(F((int32_t)rb_[i]) * 1.52590219e-5f));
@@ -2171,12 +2475,16 @@ void Engine::fxMurmuration(float dtf, Color* v) {
     // around the loop: right up to n / 2, left short of it, so no light is visited twice). Along a
     // walk exp(-A d^2) follows g *= r, r *= exp(-2A), re-anchored with exp every 32 lights. Flocks
     // are taken in order, so each light still sums its flocks in fx.js's order.
-    const F size = O(size), half = nF * 0.5f;
+    const F size = O(size), half = nF * 0.5f, peakVar = O(peakVar), sizeVar = O(sizeVar), edge = O(edge);
+    const bool pv = ON(peakVar), sv = ON(sizeVar), hard = edge < 1.0f; // Edge softness below 1: the shape squeezed toward a step (fx.js soften)
     for (uint16_t k = 0; k < nMotes_; k++) {
         const Mote& f = motes_[k];
-        const F p = F(f.x), w = F(f.h) * size, invW = 1.0f / w, A = 2.2f * invW * invW;
+        // Size variety: some flocks narrower, by 1 - sizeVar * hash(k, 506)
+        const F w = sv ? F(f.h) * size * (1.0f - sizeVar * hashF(k, 506)) : F(f.h) * size;
+        const F p = F(f.x), invW = 1.0f / w, A = 2.2f * invW * invW;
         const F reach = w * 3.03485193f, q = fexp(-2.0f * A);
-        const V3 c = ld(C_[seqI(k)]);
+        // Brightness variety: the flock's peak, scaling the color once
+        const V3 c0 = ld(C_[seqI(k)]), c = pv ? scale3(c0, 1.0f - peakVar * hashF(k, 505)) : c0;
         int32_t jr = ifloor(p);
         if (F(jr) < p) jr++; // first light at or right of p
         for (int side = 1; side >= -1; side -= 2) {
@@ -2186,8 +2494,11 @@ void Engine::fxMurmuration(float dtf, Color* v) {
             for (int32_t cnt = 0;; cnt++, j += side) {
                 const F d = side > 0 ? F(j) - p : p - F(j);
                 if (!(d < reach) || (side > 0 ? d > half : !(d < half))) break;
-                if (!(cnt & 31)) { g = fexp(-A * d * d); r = fexp(-A * (2.0f * d + 1.0f)); }
-                add(v, n, i, c, g);
+                if (hard) { const F a = soften(fexp(-(d * invW) * (d * invW)), edge); if (a > 1e-4f) add(v, n, i, c, perc(a)); }
+                else {
+                    if (!(cnt & 31)) { g = fexp(-A * d * d); r = fexp(-A * (2.0f * d + 1.0f)); }
+                    add(v, n, i, c, g);
+                }
                 g = g * r; r = r * q;
                 i += side;
                 if (i == n) i = 0; else if (i < 0) i = n - 1;
@@ -2201,18 +2512,55 @@ void Engine::fxSolid(Color* v) {
     const Color c = C_[0];
     for (int i = 0; i < n_; i++) v[i] = c;
 }
-// gradient and static: each light's color was worked out in configure()
+// Gradient (fx.js gradient): the colors in order, each an even band, Pattern size the share of the strand
+// one pass takes (Forever: the whole strand), Start point where the strand begins in the colors (within
+// .015 of a color's start it lands on it), Movement sliding it along in lights a second (gx_, kept within
+// one pass). Color blending is how wide the blend at each edge is. A still whole strand has walls at its
+// ends: an edge near an end blends over no more than the distance to it. In screen values, as fx.js.
+void Engine::fxGradient(float dtf, Color* v) {
+    const int n = n_, L = nC_;
+    const F e = O(blend), pct = O(sizePct), speed = O(speed);
+    const bool whole = pct >= INF || !(pct != 0.0f);
+    const F size = whole ? F(n) : fmaxF(F(1.0f), F(n) * pct / 100.0f), Lf = F(L);
+    const bool walls = whole && !(speed != 0.0f);
+    F gx = F(gx_) + speed * F(dtf) * (SEL(dir) == OPT_rev ? F(-1.0f) : F(1.0f));
+    gx = fmodF(gx, size); // a whole pass further on is the same picture
+    gx_ = raw(gx);
+    F st = O(start);
+    const F sk = F(iround(st * Lf)) / Lf;
+    if (fabsF(st - sk) < 0.015f) st = sk;
+    V3 C[STRAND_MAX_COLORS];
+    for (int j = 0; j < L; j++) C[j] = toScr(C_[j]);
+    const F y0 = (st - gx / size) * Lf, invSize = 1.0f / size, h2 = e / 2.0f;
+    for (int i = 0; i < n; i++) {
+        const F y = ((F(i) - gx) * invSize + st) * Lf;
+        const int32_t k = ifloor(y), b = iround(y);
+        const F h = walls ? fminF(h2, fmaxF(F(0.0f), fminF(F(b) - y0, y0 + Lf - F(b)))) : h2;
+        const F d = fabsF(y - F(b)), w = h > 0.0f && d < h ? (h - d) / (2.0f * h) : F(0.0f);
+        const V3& A = C[imod(k, L)]; const V3& B = C[imod(b == k ? k - 1 : k + 1, L)];
+        const V3 c = mix3(A, B, w);
+        const F ch[3] = { c.r, c.g, c.b };
+        float* out = &v[i].r;
+        for (int q = 0; q < 3; q++) { // toLin, through the table: a screen value * 256
+            const F x = clampF(ch[q] * 256.0f + 0.5f, F(0.0f), F(65280.0f));
+            STRAND_CONV();
+            out[q] = raw(gammaLin16((uint32_t)raw(x)));
+        }
+    }
+}
+// static: each light's color was worked out in configure()
 void Engine::fxImage(Color* v) {
     const uint8_t* p = img_;
     for (int i = 0; i < n_; i++, p += 3) { v[i].r = raw(gammaLin(p[0])); v[i].g = raw(gammaLin(p[1])); v[i].b = raw(gammaLin(p[2])); }
 }
 // The palette table slides along the strand; each light reads it at its own offset and eases toward
 // that color, in screen values.
-void Engine::fxBlends(float dtf, Color* v) {
+void Engine::fxBlends(float tf, float dtf, Color* v) {
     const int n = n_;
     const F dt = dtf;
     if (!wInit_) {
-        const F sh = F(rnd()) * 256.0f; // exact: 24 random bits times 256
+        // Start point: light 0 reads start * 256 (8 = its quadwave8 offset); 0 (Random) draws it
+        const F sh = ON(start) ? fmodF(O(start) * 256.0f - 8.0f, F(256.0f)) : F(rnd()) * 256.0f; // exact: 24 random bits times 256
         const int32_t si = ifloor(sh);
         wShI_ = (uint8_t)si; wShF_ = raw(sh - F(si));
         w0_ = true; wInit_ = true;
@@ -2224,8 +2572,8 @@ void Engine::fxBlends(float dtf, Color* v) {
     if (sf >= 1.0f) sf = F(0.0f); // a fraction that rounded up to 1
     wShF_ = raw(sf);
     wShI_ = (uint8_t)imod((int32_t)wShI_ + carry, 256);
-    // each 60 ms of real time (dt / speed) a light keeps .5 + .42 * soft of its distance to its color
-    F kk = w0_ ? F(1.0f) : 1.0f - fpow(0.5f + 0.42f * O(soft), dt / (F(spd_) * 0.06f));
+    // each 60 ms of real time (dt / speed) a light keeps lagLeft(soft) of its distance to its color
+    F kk = w0_ ? F(1.0f) : 1.0f - fpow(lagLeft(O(soft)), dt / (F(spd_) * 0.06f));
     w0_ = false;
     if (kk < 0.0f) kk = F(0.0f);
     const bool snap = !(kk < 1.0f);
@@ -2234,8 +2582,34 @@ void Engine::fxBlends(float dtf, Color* v) {
     uint8_t qw[16];
     for (int j = 0; j < 16; j++) qw[j] = quadwave8((uint32_t)((j + 1) * 16) & 255u); // ((i + 1) * 16) & 255 repeats every 16 lights
     const uint32_t sh = wShI_;
+    // Ripples: light i reads quadwave8 at floor(((i + 1) * 256 + pq) / W), pq the drift in 1/256 lights (plus
+    // 4 widths, so it is never negative), times the depth. The classic ripples (depth 1, width 16, still) are qw.
+    const int32_t W = iround(O(rwidth));
+    const F dep = O(ripple), rmove = O(rmove);
+    const bool classic = dep == 1.0f && W == 16 && rmove == 0.0f;
+    uint32_t qQ = 0, qR = 0, dQ = 0, dR = 0, dM = 0; int32_t dS = 33; // the quotient and remainder, their steps; depth = dM / 2^dS
+    if (!classic) {
+        int32_t pq = 0;
+        if (rmove != 0.0f) { VNoise nz; nz.init(621); pq = ifloor(rmove * F(W) * 6.0f * (nz.at(tf * 0.04f) - 0.5f) * 256.0f) + 4 * W * 256; }
+        const uint32_t x0 = (uint32_t)(256 + pq), w = (uint32_t)W;
+        qQ = x0 / w; qR = x0 % w; dQ = 256u / w; dR = 256u % w;
+        // floor(dep * q + .5) exactly, in integers: dep is dM / 2^dS (dS >= 23 for dep <= 1)
+        const uint32_t b = bitsOf(dep), e = (b >> 23) & 255u;
+        if (e) { dM = (b & 0x7FFFFFu) | 0x800000u; dS = 150 - (int32_t)e; }
+    }
     for (int i = 0; i < n; i++) {
-        const uint8_t* tg = img_ + ((sh + 3u * (uint32_t)i + qw[i & 15]) & 255u) * 3;
+        uint32_t qq;
+        if (classic) qq = qw[i & 15];
+        else {
+            qq = quadwave8(qQ);
+            if (dS != 23 || dM != 0x800000u) { // not depth 1: dep * q, rounded half up (always 0 below dep = 2^-9)
+                const uint32_t x = dM * qq;
+                qq = dS > 32 ? 0u : dS == 32 ? x >> 31 : (x >> dS) + ((x >> (dS - 1)) & 1u);
+            }
+            qQ += dQ; qR += dR;
+            if (qR >= (uint32_t)W) { qR -= (uint32_t)W; qQ++; }
+        }
+        const uint8_t* tg = img_ + ((sh + 3u * (uint32_t)i + qq) & 255u) * 3;
         const uint32_t h = hash32(i, (int32_t)(frame_ ^ 0x3c6ef372u));
         const uint32_t dith[3] = { h, (h << 11) | (h >> 21), (h << 22) | (h >> 10) };
         float* out = &v[i].r;
@@ -2297,7 +2671,7 @@ STRAND_HOT inline void layOverH(uint16_t* o, F r, F g, F b) {
 }
 } // namespace
 
-Stack::Stack() : scratch_(0), own_(0), acc_(0), scratchN_(0), budget_(0), n_(0), nL_(0), asked_(0), mode_(0), stopped_(false), callerFrame_(false) { memset(L_, 0, sizeof(L_)); }
+Stack::Stack() : scratch_(0), own_(0), acc_(0), scratchN_(0), budget_(0), bottom_(0), n_(0), nL_(0), asked_(0), mode_(0), stopped_(false), callerFrame_(false) { memset(L_, 0, sizeof(L_)); }
 Stack::~Stack() { release(); }
 void Stack::freeFrame() {
     if (scratch_) free(scratch_);
@@ -2311,36 +2685,41 @@ void Stack::release() {
     freeFrame();
     nL_ = 0; asked_ = 0; stopped_ = false;
 }
-void Stack::begin(uint16_t n, size_t budget, bool callerFrame) {
+void Stack::begin(uint16_t n, size_t budget, bool callerFrame, size_t bottomBudget) {
     release();
     n_ = n > STRAND_MAX_LEDS ? STRAND_MAX_LEDS : n;
     budget_ = budget;
+    bottom_ = bottomBudget;
     callerFrame_ = callerFrame;
 }
 size_t Stack::layerBytes(uint8_t k) const { return k < nL_ && L_[k].eng ? sizeof(Engine) + L_[k].eng->stateBytes() : 0; }
 // The frame memory the layers need: how long the scratch is, and (for the stack's own frame) whether
-// the compact frame is the smaller.
-void Stack::plan(bool own, uint16_t& scratchN, bool& compact) const {
+// the compact frame is the smaller, or no frame is needed at all (lazy: one layer with an engine, not
+// drawing straight into the frame, and solid layers; each light is laid together when it is read).
+void Stack::plan(bool own, uint16_t& scratchN, bool& compact, bool& lazy) const {
     uint16_t notDirect = 0, any = 0; // the longest layer that needs the scratch in a plain frame, and in a compact one
+    uint8_t engines = 0;
     for (uint8_t k = 0; k < nL_; k++) {
         const Layer& L = L_[k];
         if (!L.eng) continue;
+        engines++;
         if (L.m > any) any = L.m;
         if (!L.direct && L.m > notDirect) notDirect = L.m;
     }
-    compact = own && (size_t)n_ * 12 + (size_t)notDirect * 12 > (size_t)n_ * 6 + (size_t)any * 12;
+    lazy = own && ((engines == 1 && notDirect) || !nL_); // (no layer at all: nothing to keep)
+    compact = own && !lazy && (size_t)n_ * 12 + (size_t)notDirect * 12 > (size_t)n_ * 6 + (size_t)any * 12;
     scratchN = compact ? any : notDirect;
 }
 size_t Stack::frameBytes() const {
     if (mode_) return (size_t)scratchN_ * sizeof(Color) + (own_ ? (size_t)n_ * sizeof(Color) : 0) + (acc_ ? (size_t)n_ * 6 : 0);
-    uint16_t sN; bool c;
-    plan(!callerFrame_, sN, c);
-    return (size_t)sN * sizeof(Color) + (callerFrame_ ? 0 : (size_t)n_ * (c ? 6 : sizeof(Color)));
+    uint16_t sN; bool c, lz;
+    plan(!callerFrame_, sN, c, lz);
+    return (size_t)sN * sizeof(Color) + (callerFrame_ || lz ? 0 : (size_t)n_ * (c ? 6 : sizeof(Color)));
 }
 bool Stack::compact() const {
     if (mode_) return mode_ == 3;
-    uint16_t sN; bool c;
-    plan(!callerFrame_, sN, c);
+    uint16_t sN; bool c, lz;
+    plan(!callerFrame_, sN, c, lz);
     return c;
 }
 size_t Stack::stateBytes() const {
@@ -2394,7 +2773,7 @@ bool Stack::add(const Config& cfg, const Range* at, uint8_t nAt, float lvl) {
     // with it the layers and the frame must stay inside the budget (the frame is only counted here: it is taken later, once)
     freeFrame();
     nL_++;
-    if (budget_ && nL_ > 1 && stateBytes() > budget_) {
+    if ((budget_ && nL_ > 1 && stateBytes() > budget_) || (bottom_ && nL_ == 1 && stateBytes() > bottom_)) {
         nL_--;
         Engine::destroy(L.eng); memset(&L, 0, sizeof(L));
         stopped_ = true;
@@ -2408,10 +2787,11 @@ bool Stack::add(const Config& cfg, const Range* at, uint8_t nAt, float lvl) {
 bool Stack::take(bool own) {
     freeFrame();
     for (;;) {
-        uint16_t sN; bool c;
-        plan(own, sN, c);
+        uint16_t sN; bool c, lz;
+        plan(own, sN, c, lz);
         bool ok = true;
         if (sN) { scratch_ = (Color*)malloc((size_t)sN * sizeof(Color)); ok = scratch_ != 0; }
+        if (ok && lz) { scratchN_ = sN; mode_ = 4; return true; }
         if (ok && own && n_) {
             if (c) { acc_ = (uint16_t*)malloc((size_t)n_ * 6); ok = acc_ != 0; }
             else { own_ = (Color*)malloc((size_t)n_ * sizeof(Color)); ok = own_ != 0; }
@@ -2485,6 +2865,10 @@ void Stack::drawPlain(const float* t, const float* dt, Color* out) {
 void Stack::frameAt(const float* t, const float* dt) {
     if (mode_ < 2 && !take(true)) return;
     if (mode_ == 2) { drawPlain(t, dt, own_); return; }
+    if (mode_ == 4) { // lazy: the one layer with an engine draws into the scratch; read() lays each light together
+        for (uint8_t k = 0; k < nL_; k++) if (L_[k].eng && L_[k].m) L_[k].eng->render(t[k], dt[k], scratch_);
+        return;
+    }
     // compact: every layer draws into the scratch and is laid over the frame of halves
     memset(acc_, 0, (size_t)n_ * 6);
     for (uint8_t k = 0; k < nL_; k++) {
@@ -2508,11 +2892,39 @@ void Stack::frameAt(const float* t, const float* dt) {
     }
 }
 
+// Light i of the lazy frame: drawPlain's steps for this one light, in the same order with the same
+// arithmetic (bit for bit what a plain frame holds). The layer with the engine is not direct here.
+Color Stack::lazyLight(uint32_t i) const {
+    Color o = { 0.0f, 0.0f, 0.0f };
+    for (uint8_t k = 0; k < nL_; k++) {
+        const Layer& L = L_[k];
+        if (!L.m) continue;
+        uint32_t idx = 0; bool in = false;   // where light i is among the layer's own lights
+        for (uint8_t j = 0; j < L.nAt; j++) {
+            if (i < L.at[j][0]) break;
+            if (i <= L.at[j][1]) { idx += i - L.at[j][0]; in = true; break; }
+            idx += (uint32_t)(L.at[j][1] - L.at[j][0] + 1);
+        }
+        if (!in) continue;
+        if (!L.eng) {
+            if (isDark(L.solid)) continue;
+            layOver(o, L.solid.r, L.solid.g, L.solid.b);
+            continue;
+        }
+        const Color& p = scratch_[idx];
+        if (isDark(p)) continue;
+        if (L.lvl == 1.0f) layOver(o, F(p.r), F(p.g), F(p.b));
+        else { const F lvl = L.lvl; layOver(o, F(p.r) * lvl, F(p.g) * lvl, F(p.b) * lvl); }
+    }
+    return o;
+}
+
 void Stack::read(uint16_t first, uint16_t count, Color* out) const {
     for (uint16_t k = 0; k < count; k++) {
         const uint32_t i = (uint32_t)first + k;
         if (i >= n_ || mode_ < 2) { out[k].r = out[k].g = out[k].b = 0.0f; continue; }
         if (mode_ == 2) out[k] = own_[i];
+        else if (mode_ == 4) out[k] = lazyLight(i);
         else { out[k].r = fromHalf(acc_[i * 3]); out[k].g = fromHalf(acc_[i * 3 + 1]); out[k].b = fromHalf(acc_[i * 3 + 2]); }
     }
 }
@@ -2696,4 +3108,18 @@ STRAND_HOT void toRGB8(const Color* in, uint16_t n, float bri, uint8_t* rgb) {
     }
 }
 
+} // namespace strand
+
+// ---------------------------------------------------------------- the newer effects, a file each
+// Each defines Engine::fx<Name> and Engine::<name>Bytes(), the size of its state block (xs_, zeroed by
+// configure(); the effect sets it up on its first frame, drawing random numbers where fx.js does).
+namespace strand {
+#include "strand_fx_aurora.inc"
+#include "strand_fx_trail.inc"
+#include "strand_fx_eyes.inc"
+#include "strand_fx_wander.inc"
+#include "strand_fx_bloom.inc"
+#include "strand_fx_rblends.inc"
+#include "strand_fx_picture.inc"
+#include "strand_fx_wblends.inc"
 } // namespace strand

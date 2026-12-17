@@ -1,7 +1,7 @@
 # Strand firmware
 
 The controller firmware the [Strand](https://strandled.com) app installs on LED controllers:
-[WLED](https://github.com/wled/WLED) v16.0.1, unchanged, plus one usermod, `strand_engine`, which
+[WLED](https://github.com/wled/WLED) v16.0.1 plus one usermod, `strand_engine`, which
 plays Strand's layered looks on the controller itself, so the lights keep running with the phone
 off or away.
 
@@ -18,7 +18,20 @@ build files. WLED itself is fetched at the pinned tag when you build.
   - `?color=00FF00` uses this color in its top layer this time
   - `http://<controller>/trigger/back` ends the trigger that is playing
   - `&key=...` when a key has been set
-- **`strand` in `/json/info`**: engine version, frame time, layers playing, trigger list.
+- **Pictures**: your own pictures for the Picture effect, stored on the controller as
+  `/pic-<id>.rgb` and uploaded through WLED's `/upload`. `{"strand":{"pics":{"del":"<id>"}}}` deletes one.
+- **A crash log**: each unexpected restart (crash, watchdog, out of memory) is kept in
+  `/strand-resets.txt`, newest first, last 10, with where it crashed, uptime, lowest free memory and
+  what was playing. `{"strand":{"resets":{"clear":true}}}` empties it.
+- **`strand` in `/json/info`**: engine version, frame time, layers playing, triggers, pictures,
+  free storage, restart log (`resets`) and crash count since it was last cleared (`crashes`).
+
+Two changes to how WLED itself is built, both in `platformio_override.ini`:
+
+- ESP8266 images are built with `WLED_DISABLE_2D` (matrix effects; Strand drives single strands),
+  which makes room for the engine.
+- `patches/esp_async_tcp_write.py` fixes a bug in the network library, ESPAsyncTCP on the ESP8266 and
+  AsyncTCP on the ESP32s, that cut replies short when memory was low. See the script for details.
 
 Everything else (Wi-Fi, LED settings, presets, the web interface, the JSON and UDP interfaces) is
 WLED's and works as it does there.
@@ -31,21 +44,21 @@ this repository's [releases](../../releases).
 
 | WLED release name | File | Bytes |
 |---|---|---|
-| ESP8266 | `strand-esp8266.bin` | 1,011,344 |
-| ESP8266_160 | `strand-esp8266_160.bin` | 1,011,344 |
-| ESP8266_compat | `strand-esp8266_compat.bin` | 1,009,744 |
-| ESP32 | `strand-esp32.bin` | 1,370,864 |
-| ESP32_Ethernet | `strand-esp32_ethernet.bin` | 1,389,808 |
-| ESP32_WROVER | `strand-esp32_wrover.bin` | 1,409,056 |
-| ESP32-C3 | `strand-esp32-c3.bin` | 1,344,720 |
-| ESP32-C3-QIO | `strand-esp32-c3-qio.bin` | 1,347,488 |
-| ESP32-S2 | `strand-esp32-s2.bin` | 1,308,608 |
-| ESP32-S3_4M_qspi | `strand-esp32-s3_4m_qspi.bin` | 1,296,144 |
-| ESP32-S3_8MB_opi | `strand-esp32-s3_8mb_opi.bin` | 1,297,840 |
-| ESP32-S3_8MB_qspi | `strand-esp32-s3_8mb_qspi.bin` | 1,296,144 |
-| ESP32-S3_8MB_none | `strand-esp32-s3_8mb_none.bin` | 1,295,376 |
-| ESP32-S3_16MB_opi | `strand-esp32-s3_16mb_opi.bin` | 1,297,840 |
-| ESP32-S3_WROOM-2 | `strand-esp32-s3_wroom-2.bin` | 1,297,424 |
+| ESP8266 | `strand-esp8266.bin` | 1,006,128 |
+| ESP8266_160 | `strand-esp8266_160.bin` | 1,006,128 |
+| ESP8266_compat | `strand-esp8266_compat.bin` | 1,003,760 |
+| ESP32 | `strand-esp32.bin` | 1,418,304 |
+| ESP32_Ethernet | `strand-esp32_ethernet.bin` | 1,437,888 |
+| ESP32_WROVER | `strand-esp32_wrover.bin` | 1,460,592 |
+| ESP32-C3 | `strand-esp32-c3.bin` | 1,403,424 |
+| ESP32-C3-QIO | `strand-esp32-c3-qio.bin` | 1,406,192 |
+| ESP32-S2 | `strand-esp32-s2.bin` | 1,361,456 |
+| ESP32-S3_4M_qspi | `strand-esp32-s3_4m_qspi.bin` | 1,344,480 |
+| ESP32-S3_8MB_opi | `strand-esp32-s3_8mb_opi.bin` | 1,346,176 |
+| ESP32-S3_8MB_qspi | `strand-esp32-s3_8mb_qspi.bin` | 1,344,480 |
+| ESP32-S3_8MB_none | `strand-esp32-s3_8mb_none.bin` | 1,343,728 |
+| ESP32-S3_16MB_opi | `strand-esp32-s3_16mb_opi.bin` | 1,346,176 |
+| ESP32-S3_WROOM-2 | `strand-esp32-s3_wroom-2.bin` | 1,345,776 |
 
 **Tested on hardware: only `ESP8266` (a 4 MB board, 157 lights).** Every other image is
 compile-checked only so far. ESP02 (2 MB) and ESP01 (1 MB) boards are not covered: the image does
@@ -74,6 +87,7 @@ Images and `manifest.json` (names, sizes, SHA-256 sums) land in `out/`.
   which is not in this repository, so they do not run from here as they are.
 - `platformio_override.ini` one build environment per board, each extending WLED's own
 - `build.sh`, `manifest.py`, `docker/` the build
+- `patches/` build-time fixes to libraries WLED downloads
 
 ## License
 

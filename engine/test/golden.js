@@ -44,7 +44,7 @@ const STEP_DT = 1 / 32, RNG_DT = 0.0337
 // tol: absolute error allowed on linear light (0..1). tolBig: the same for frames with t > 100 s, where
 // float t (24 bits: ~1e-5 s at 100 s, 1.2e-4 s at 1234 s) is coarser than fx.js's double t.
 // outliers: share of compared values allowed past tol (a rounding that lands the other side of .5).
-function add(name, look, opt = {}) { cases.push({ name, look, n: opt.n || 157, mode: opt.mode || 'sample', frames: opt.frames || 160, every: opt.every || 16, tol: opt.tol || 3e-3, tolBig: opt.tolBig, outliers: opt.outliers || 0, seed: opt.seed || 12345, dt: opt.dt, fixed: opt.fixed }) }
+function add(name, look, opt = {}) { cases.push({ name, look, n: opt.n || 157, mode: opt.mode || 'sample', frames: opt.frames || 160, every: opt.every || 16, tol: opt.tol || 3e-3, tolBig: opt.tolBig, outliers: opt.outliers || 0, seed: opt.seed || 12345, dt: opt.dt, fixed: opt.fixed, mod: opt.mod }) }
 const seq = (o, extra = {}) => ({ fx: extra.fx, seq: extra.seq || CANE, o })
 
 // ---------- spread
@@ -89,16 +89,16 @@ for (const [nm, o] of [['default', {}], ['single', { second: 0 }], ['soft', { sh
 
 // ---------- twinkle
 for (const [nm, o, n] of [
-  ['default', {}], ['retro', { cool: true, density: 0.6 }], ['even', { random: 0, density: 0.25 }], ['even-stepset', { random: 0, density: 0.25, stepSet: true }],
+  ['default', {}], ['retro', { density: 0.6 }], ['even', { random: 0, density: 0.25 }], ['even-stepset', { random: 0, density: 0.25, stepSet: true }],
   ['mixed-stepset', { random: 0.5, density: 0.1, stepSet: true, timing: 0.3 }],
   ['one-clock', { timing: 0 }], ['forever', { hold: 1e9, rest: 0.1 }], ['hold', { hold: 0.5, wait: 2 }],
   ['durvar', { durVar: 0.5, fadeCurve: 0.5, peakVar: 0.5 }], ['fixed', { fixed: true, random: 1 }],
-  ['rest', { rest: 0.05, cool: true }], ['sparse', { density: 0.01, wait: 30, rest: 0.02 }],
+  ['rest', { rest: 0.05 }], ['sparse', { density: 0.01, wait: 30, rest: 0.02 }],
   ['curve1', { fadeCurve: 1 }],
   ['burst', { burst: 1, burstReach: 4 }], ['burst-n300', { burst: 0.2, burstReach: 6 }, 300],
   ['burst-fwd-same', { burst: 0.5, burstSides: 'fwd', burstColor: 'same' }], ['burst-rev-own', { burst: 0.5, burstSides: 'rev', burstColor: 'own' }],
   ['burst-random', { burst: 0.5, burstSides: 'random', burstFalloff: 0, burstReachVar: 0 }],
-  ['burst-nodelay', { burst: 0.3, burstDelay: 0, burstReach: 10 }], ['burst-cool-rest', { burst: 0.6, cool: true, rest: 0.05, burstDelay: 0.3 }],
+  ['burst-nodelay', { burst: 0.3, burstDelay: 0, burstReach: 10 }], ['burst-cool-rest', { burst: 0.6, rest: 0.05, burstDelay: 0.3 }],
   ['burst-far', { burst: 0.05, burstReach: 100, burstDelay: 0.005, burstFalloff: 1 }],
   ['burst-even', { burst: 1, random: 0, density: 0.2, burstReach: 3 }],
 ]) add('twinkle/' + nm, { fx: 'twinkle', C: P5, o }, { n })
@@ -386,6 +386,163 @@ BL('one-color', { C: ['FF9700'] })
 BL('big-dt', { C: P5, pos: POS5, o: { w: SP5 } }, { dt: 0.13, frames: 80, every: 8 })
 BL('glints', { over: 'glints', C: P5, pos: POS5, base: '0A1A40', o: { w: SP5, glintRate: 1 } })
 
+// ---------- settings added to bring every effect up to Twinkle's depth (warm fade, variety, out of step,
+// run from the other end, ...): the cases gen-golden.js (Android) has for them, then each setting on its own
+const G3 = ['FF3500', '00FF00', '2040FF'], JACK = [['FF8000', 4], ['off', 1], ['AF00FF', 2], ['off', 1]], HB = [['FF0000', 3], ['FF5A9F', 3]]
+// mirrors of gen-golden.js
+add('spread/shimmer-warm', { fx: 'spread', seq: CANE, o: { shimmer: 0.8, shimmerCycle: 2 } })
+add('breathe/out-of-step-warm', { fx: 'breathe', seq: CANE, o: { outOfStep: 0.7, depth: 1 } })
+add('breathe/length-variety-flip', { fx: 'breathe', seq: JACK, o: { durVar: 0.8, waves: 1.5, flip: true, period: 2.5 } })
+add('heartbeat/waves-warm', { fx: 'heartbeat', seq: HB, o: { waves: 1 } })
+add('heartbeat/out-of-step-flip', { fx: 'heartbeat', seq: [['FF0000', 3], ['FFF3E4', 3]], o: { outOfStep: 1, waves: 0.5, flip: true, rest: 0 } })
+add('aurora/crest-wobble-blend', { fx: 'aurora', C: ['00FF90', '0060FF', 'A000FF'], o: { crest: 6, wobble: 0.9, blend: 0.2 } })
+add('aurora/broad-hard-flip', { fx: 'aurora', C: P5, o: { crest: 0.3, wobble: 0, blend: 0, flip: true, w: [5, 1, 1, 0.4, 2] } })
+R('wicks', 'density-size-variety', P3, { density: 0.4, size: 3, peakVar: 0.8 })
+R('candles', 'calm-gusts', ['FFF4E4', 'FFC500'], { night: 4, calm: 0.8, gust: 90 }, { frames: 300, every: 20 })
+R('trail', 'variety-keep-warm', P5, { heads: 5, speedVar: 0.8, peakVar: 0.6, keep: true, tail: 1.5 })
+R('trail', 'bounce-variety', G3, { bounce: true, heads: 3, speedVar: 1, keep: true })
+R('burst', 'variety-warm', P5, { rate: 6, sizeVar: 0.8, fadeCurve: 0.5, flashSize: 7 }, { frames: 300, every: 20 })
+R('burst', 'tail-flash1', G3, { rate: 6, fadeCurve: 5, flashSize: 1, twoColor: false }, { frames: 300, every: 20 })
+add('procession/sweep-flip', { fx: 'procession', C: P5, o: { style: 'wipe', flip: true } })
+add('procession/center-flip', { fx: 'procession', C: G3, o: { style: 'center', flip: true, edge: 6 } })
+add('procession/dark-warm', { fx: 'procession', C: P5, o: { style: 'dark' } })
+for (const shape of ['smooth', 'late', 'early']) add('wipe/pace-' + shape, { fx: 'wipe', C: G3, o: { shape, edge: 4 } })
+add('wipe/clear', { fx: 'wipe', C: G3, o: { clear: true, style: 'oneway' } })
+add('wipe/clear-center-flip', { fx: 'wipe', C: P5, o: { clear: true, style: 'center', flip: true, pause: 1, edge: 3 } })
+add('wipe/stack-flip', { fx: 'wipe', C: G3, o: { style: 'stack', speed: 60, flip: true } }, { mode: 'step', n: 12, frames: 300, every: 15 })
+R('eyes', 'fadeout-blink-warm', G3, { count: 4, fadeOut: 2, blinkLen: 0.5, blinkEvery: 1.2, peakVar: 0.7, life: 3 }, { frames: 300, every: 20 })
+R('snow', 'wind-variety-warm', G3, { wind: -6, size: 4, sizeVar: 0.9, peakVar: 0.5, density: 3 })
+R('drip', 'flip-splash-warm', G3, { cycle: true, every: 0.3, swell: 0.4, splashSize: 7, flip: true }, { frames: 300, every: 20 })
+R('fire', 'palette-two', ['FF0000', 'FFC500'], { colors: 'palette' })
+R('fire', 'fire-colors-flip', P5, { colors: 'fire', origin: 'one', flip: true })
+R('fireflies', 'hold-curve-fixed-warm', P5, { count: 3, hold: 0.8, fadeCurve: 3, fixed: true, drift: 4 }, { frames: 300, every: 20 })
+R('fireflies', 'soft-tail', G3, { count: 2, fadeCurve: 0.4, hold: 0.2 }, { frames: 300, every: 20 })
+R('wander', 'flip', P5, { flip: true })
+R('rain', 'size-variety-flip-warm', P5, { rate: 10, size: 4, peakVar: 0.7, flip: true, pool: 6 }, { frames: 300, every: 20 })
+R('murmuration', 'variety-warm', P5, { flocks: 6, peakVar: 0.9 })
+// each setting on its own, and next to others it shares code with
+add('spread/warm-no-shimmer', { fx: 'spread', seq: CANE, o: { fadeLen: 2 } })
+add('spread/shimmer-warm-off-gaps', { fx: 'spread', seq: JACK, o: { shimmer: 1, shimmerCycle: 0.4 } })
+add('breathe/out-of-step', { fx: 'breathe', seq: CANE, o: { outOfStep: 1, shape: 'even' } })
+add('breathe/length-variety', { fx: 'breathe', C: P5, o: { durVar: 1, holdTop: 0.5, holdBottom: 1 } }, { tolBig: 1e-2 })
+add('breathe/warm', { fx: 'breathe', seq: CANE, o: {} })
+add('breathe/warm-waves', { fx: 'breathe', seq: JACK, o: { waves: 3, depth: 1, shape: 'late' } })
+add('breathe/flip-waves', { fx: 'breathe', seq: CANE, o: { flip: true, waves: 1 } })
+add('heartbeat/waves', { fx: 'heartbeat', C: ['FF0010', 'FF6070'], o: { waves: 3, sharp: 0.3 } })
+add('heartbeat/out-of-step', { fx: 'heartbeat', C: ['FF0010', 'FF6070'], o: { outOfStep: 0.4 } })
+add('heartbeat/warm', { fx: 'heartbeat', C: ['FFF3E4'], o: { rest: 0.05 } })
+add('aurora/crest1', { fx: 'aurora', C: ['00FF7F', '00BFFF', '8A2BE2'], o: { crest: 1 } })
+add('aurora/crest8-narrow', { fx: 'aurora', C: ['00FF7F', '00BFFF', '8A2BE2'], o: { crest: 8, scale: 0.2 } })
+add('aurora/blend-half', { fx: 'aurora', C: P5, o: { blend: 0.5, drift: 3 } })
+add('aurora/wobble1', { fx: 'aurora', C: P5, o: { wobble: 1, drift: 2 } })
+add('aurora/still-no-wobble', { fx: 'aurora', C: ['00FF7F', '00BFFF', '8A2BE2'], o: { wobble: 0, drift: 0, ripple: 0, blend: 0.7 } })
+add('aurora/w-blend', { fx: 'aurora', C: P5, o: { w: W5, blend: 0.3, crest: 3 } })
+R('wicks', 'density', P3, { density: 0.25 })
+R('wicks', 'size', P3, { size: 4, w: [6, 2, 2] }, { n: 158 })
+R('wicks', 'peak-variety', P3, { peakVar: 1, gust: 30 })
+R('wicks', 'size-big-sparse', P3, { size: 30, density: 0.5, peakVar: 0.3 }, { n: 300 })
+R('candles', 'gusts', ['FFF4E4'], { gust: 120, calm: 1, night: 8 })
+R('trail', 'speed-variety', P5, { speedVar: 0.6, sparkle: 0, heads: 6 })
+R('trail', 'peak-variety', P5, { peakVar: 1, whiteHead: true, headSize: 3 })
+R('trail', 'keep', P4, { keep: true, w: WF, heads: 4, sparkle: 0 })
+R('trail', 'warm', ['FFF3E4', 'DCE8FF'], { tail: 3 })
+R('trail', 'warm-crackle', P5, { sparkle: 1, speed: 80 })
+R('trail', 'bounce-speed-variety-rev', P5, { bounce: true, speedVar: 0.4, dir: 'rev', heads: 4, sparkle: 0.3 })
+R('burst', 'size-variety', P5, { sizeVar: 1, rate: 5, size: 30 })
+R('burst', 'fade-curve1', P5, { fadeCurve: 1, rate: 4 })
+R('burst', 'flash-even', P5, { flashSize: 4, rate: 8 })
+R('burst', 'flash-wide-no-flash', P5, { flashSize: 31, flash: false, rate: 8 })
+R('burst', 'flash-wide', P5, { flashSize: 31, rate: 3 })
+R('burst', 'warm', ['FFF3E4', 'DCE8FF'], { rate: 5, crackle: 0.8 })
+add('procession/dark-warm-late', { fx: 'procession', C: ['FFF3E4', 'DCE8FF', 'FF0000'], o: { style: 'dark', shape: 'late', fade: 2, hold: 1 } })
+add('procession/cross-flip', { fx: 'procession', C: P5, o: { flip: true } })
+for (const shape of ['smooth', 'late', 'early']) add('wipe/pace-ends-' + shape, { fx: 'wipe', C: P5, o: { shape, speed: 60 } })
+add('wipe/pace-center-early', { fx: 'wipe', C: P5, o: { shape: 'early', style: 'center', edge: 10, pause: 3 } })
+add('wipe/pace-forever', { fx: 'wipe', C: P5, o: { shape: 'smooth', pause: 1e9, speed: 0.5 } })
+add('wipe/clear-ends', { fx: 'wipe', C: P5, o: { clear: true, speed: 50, edge: 6 } })
+add('wipe/clear-pace-flip', { fx: 'wipe', C: P5, o: { clear: true, shape: 'late', flip: true, style: 'oneway', pause: 0.5 } })
+add('wipe/flip', { fx: 'wipe', C: P5, o: { flip: true, edge: 5 } })
+add('wipe/w-clear', { fx: 'wipe', C: P5, o: { w: W5, clear: true, speed: 37, edge: 2 } })
+add('wipe/stack-shape-clear-ignored', { fx: 'wipe', C: G3, o: { style: 'stack', speed: 200, shape: 'late', clear: true } }, { mode: 'step', n: 60, frames: 400, every: 20 })
+R('eyes', 'fade-out', P5, { fadeOut: 3, fadeIn: 0.3, count: 3, life: 4 }, { frames: 300, every: 20 })
+R('eyes', 'blink-long', P5, { blinkLen: 3, blinkEvery: 2, count: 3 }, { frames: 300, every: 20 })
+R('eyes', 'blink-short', P5, { blinkLen: 0.03, blinkEvery: 0.3, count: 3 }, { frames: 300, every: 20 })
+R('eyes', 'peak-variety', P5, { peakVar: 1, count: 5, life: 2 }, { frames: 300, every: 20 })
+R('eyes', 'peak-variety-forever', P5, { peakVar: 0.5, count: 5, life: 1e9, size: 2 })
+R('eyes', 'warm', ['FFF3E4'], { count: 4, fadeIn: 1, life: 3 }, { frames: 300, every: 20 })
+R('snow', 'wind', P5, { wind: 20, drift: 0 })
+R('snow', 'wind-back-gusts', P5, { wind: -20, gust: 60 }, { frames: 300, every: 20 })
+R('snow', 'size-variety', P5, { size: 8, sizeVar: 1 })
+R('snow', 'size-variety-small', P5, { size: 1, sizeVar: 1 })
+R('snow', 'peak-variety', P5, { peakVar: 1, tw: 0.2 })
+R('snow', 'warm', ['FFF3E4'], { size: 3 })
+R('drip', 'splash1', ['9FD8FF'], { splashSize: 1, every: 0.4, gravity: 4 }, { frames: 300, every: 20 })
+R('drip', 'splash30', ['9FD8FF'], { splashSize: 30, every: 0.4, gravity: 4 }, { frames: 300, every: 20 })
+R('drip', 'warm', ['FFF3E4'], { every: 0.5 }, { frames: 300, every: 20 })
+R('drip', 'flip', P5, { flip: true, cycle: true, every: 0.4, gravity: 3 }, { frames: 300, every: 20 })
+R('fire', 'palette-one', ['FF4A00'], { colors: 'palette' })
+R('fire', 'fire-colors', P5, { colors: 'fire' })
+R('fire', 'auto-three', G3, { colors: 'auto' })
+R('fire', 'flip-center', G3, { flip: true, origin: 'center' })
+R('fireflies', 'hold', P5, { hold: 2, count: 2 }, { frames: 300, every: 20 })
+R('fireflies', 'hold-hops', P5, { hold: 0.5, drift: 30, count: 3 }, { frames: 200, every: 10, seed: 3 })
+R('fireflies', 'fade-curve', P5, { fadeCurve: 6, count: 2 }, { frames: 300, every: 20 })
+R('fireflies', 'fixed', P5, { fixed: true, count: 3 }, { frames: 300, every: 20 })
+R('fireflies', 'w-fixed', P5, { w: W5, fixed: true, count: 3 }, { frames: 300, every: 20 })
+R('fireflies', 'warm', ['FFF3E4', 'DCE8FF'], { count: 3, drift: 2 }, { frames: 300, every: 20 })
+R('fireflies', 'flip', P5, { flip: true, count: 3 })
+R('rain', 'size', P5, { size: 8, rate: 4 })
+R('rain', 'size-big', P5, { size: 30, rate: 2, gravity: 0.3 }, { n: 60 })
+R('rain', 'peak-variety', P5, { peakVar: 1, rate: 8, pool: 10 })
+R('rain', 'warm', ['FFF3E4'], { rate: 6, trail: 1, pool: 8 })
+R('rain', 'flip', P5, { flip: true, rate: 6 })
+R('murmuration', 'peak-variety', P5, { peakVar: 1, flocks: 8 })
+R('murmuration', 'warm', ['FFF3E4', 'DCE8FF'], { size: 3 })
+R('wander', 'w-flip', P5, { w: W5, flip: true, restless: 1 })
+// flip is generic: renderLook reverses whatever the effect drew, before the background and the overlay
+add('twinkle/flip', { fx: 'twinkle', C: P5, o: { flip: true, density: 0.4 } })
+add('chase/flip-bg', { fx: 'chase', seq: [['FFF3E4', 2], ['off', 6]], bg: ['FF0000', '0000FF'], o: { flip: true, bgMove: 'drift' } })
+add('glints/over-flipped-breathe', { fx: 'breathe', over: 'glints', seq: CANE, o: { flip: true, waves: 2, glintRate: 1 } }, { mode: 'rng' })
+R('rain', 'flip-n1', P5, { flip: true, rate: 8 }, { n: 1 })
+R('rain', 'flip-n2', P5, { flip: true, rate: 8, size: 2 }, { n: 2 })
+// Size and size variety for the effects made of separate things (the app's FxGoldenTest has the same looks)
+R('fireflies', 'size-variety-soft', P5, { count: 3, size: 5, sizeVar: 0.8, soft: 0.6, drift: 3 }, { n: 40, frames: 150, every: 10 })
+R('fireflies', 'size-even-warm', G3, { count: 2, size: 4, soft: 0, hold: 0.5 }, { n: 40, frames: 150, every: 10 })
+R('wicks', 'size-variety', P5, { size: 6, sizeVar: 0.9, density: 0.7 })
+R('trail', 'head-size-variety', P5, { heads: 5, headSize: 6, sizeVar: 1 })
+R('eyes', 'size-variety', G3, { count: 4, size: 4, sizeVar: 1, life: 3 }, { n: 60, frames: 300, every: 20 })
+R('drip', 'size-variety', G3, { cycle: true, every: 0.3, swell: 0.4, size: 5, sizeVar: 0.8 }, { n: 40, frames: 150, every: 10 })
+R('drip', 'size-warm', G3, { every: 0.5, size: 3 }, { n: 40, frames: 150, every: 10 })
+R('embers', 'spark-size-variety', P5, { size: 6, sizeVar: 0.7, rate: 12 }, { n: 40, frames: 150, every: 10 })
+R('rain', 'drop-size-variety', P5, { rate: 10, size: 6, sizeVar: 1 }, { n: 40, frames: 150, every: 10 })
+R('murmuration', 'size-variety', P5, { flocks: 6, sizeVar: 1 }, { n: 60, frames: 120, every: 10 })
+// Start point, wave randomness, spark reach and a whole-strand bed (the app's FxGoldenTest has the same looks)
+R('wander', 'start-point', P5, { start: 0.5, restless: 0 }, { n: 40, frames: 150, every: 5 })
+R('wander', 'start-point-scrambled', G3, { start: 1, scramble: 0.4, w: [3, 1, 1] }, { n: 40, frames: 150, every: 5 })
+add('aurora/wave-randomness', { fx: 'aurora', C: ['00FF90', '0060FF', 'A000FF'], o: { chaos: 0.8 } }, { n: 60 })
+add('aurora/wave-randomness-full-flip', { fx: 'aurora', C: P5, o: { chaos: 1, crest: 3, drift: 4, ripple: 0.3, flip: true } }, { n: 60 })
+R('embers', 'reach-whole-bed', P5, { reach: 1, bed: 1e9, rate: 8 }, { n: 60, frames: 150, every: 10 })
+R('embers', 'short-reach-palette', P5, { reach: 0.3, colors: 'palette', size: 3 }, { n: 60, frames: 150, every: 10 })
+// blends' Start point (no draw for it), halfway and at the first color (the 8-step quadwave8 offset wraps)
+BL('start-half', { C: P5, pos: POS5, o: { w: SP5, start: 0.5 } }, { frames: 60, every: 5 })
+BL('start-first', { C: P5, pos: POS5, base: '0A1A40', o: { w: SP5, start: 1, soft: 0 } }, { frames: 60, every: 5 })
+// blends' ripples (depth, width, drift) and fireflies' Travel variety and Keep heading (the app's FxGoldenTest has the same looks)
+BL('ripple-shallow-narrow', { C: P5, pos: POS5, base: '0A1A40', o: { w: SP5, ripple: 0.4, rwidth: 7 } }, { frames: 300, every: 20 })
+BL('ripple-none', { C: P5, pos: POS5, o: { w: SP5, ripple: 0 } }, { frames: 300, every: 20 })
+BL('ripple-drift', { C: P5, pos: POS5, base: '0A1A40', o: { w: SP5, rmove: 1 } }, { frames: 300, every: 20 })
+BL('ripple-drift-wide-start', { C: P5, pos: POS5, o: { w: SP5, rmove: 0.6, rwidth: 30, start: 0.5 } }, { frames: 300, every: 20 })
+R('fireflies', 'travel-variety', P5, { drift: 3, driftVar: 1 }, { frames: 300, every: 20 })
+R('fireflies', 'keep-heading', P5, { drift: 4, heading: 1, count: 0.5 }, { frames: 300, every: 20 })
+R('fireflies', 'heading-variety-size-hold', P5, { drift: 2, heading: 0.7, driftVar: 0.6, size: 4, sizeVar: 0.5, hold: 1 }, { frames: 300, every: 20 })
+// aurora's Drift randomness (sample times run to 1234.5 s)
+add('aurora/drift-randomness', { fx: 'aurora', C: ['00FF90', '0060FF', 'A000FF'], o: { driftVar: 1 } })
+add('aurora/drift-randomness-half-chaos-flip', { fx: 'aurora', C: P5, o: { driftVar: 0.5, drift: 6, chaos: 0.5, flip: true } })
+// Pattern (spread) moving with Chase's motion settings (Travel speed above 0); the sample times run to 1234.5 s
+add('spread/moving', { fx: 'spread', seq: [['FF0000', 3], ['FFFFFF', 2], ['off', 2]], o: { speed: 3, fadeLen: 1 } })
+add('spread/moving-center-steps-shimmer', { fx: 'spread', seq: CANE, o: { speed: 5, dir: 'center', steps: true, shimmer: 0.5 } })
+add('spread/moving-bounce-flip-gap', { fx: 'spread', C: P5, o: { speed: 2, dir: 'bounce', bounceLen: 9, flipEvery: 3, darkGap: 1 } })
+add('spread/moving-blocks-rev', { fx: 'spread', C: P3, o: { blocks: true, speed: 12, dir: 'rev' } })
+
 // ---------- layers: { layers: [...] }, each a look plus at / lvl / speed. Frames run in order; each
 // layer has its own clock (dt * its speed) and its own random numbers (seed + its index).
 const stacks = []
@@ -419,6 +576,17 @@ stack('solids', [{ fx: 'solid', C: ['FF3500*0.2'], o: {} }, { fx: 'solid', C: ['
 stack('n5', [{ ...TW, at: [[1, 2]] }, { fx: 'solid', C: ['FF0000'], o: {}, at: [[4, 9]], lvl: 0.5 }], { n: 5 })
 stack('n1', [{ fx: 'solid', C: ['0000FF'], o: {} }, { ...TW, lvl: 0.5 }], { n: 1 })
 stack('n300', [{ fx: 'aurora', C: ['00FF7F', '00BFFF', '8A2BE2'], o: {}, at: [[0, 149]] }, { fx: 'wicks', C: P3, o: {}, at: [[150, 299]] }, { fx: 'trail', C: P5, o: {}, lvl: 0.7 }], { n: 300 })
+// flip works per layer, on the layer's own lights: a flipped wipe on two ranges, a flipped bottom layer on
+// one run (drawn straight into the frame), and flipped layers over each other
+stack('flip-ranges', [{ fx: 'wipe', C: P5, o: { edge: 2 } }, { fx: 'wipe', C: G3, o: { flip: true, edge: 2, speed: 30 }, at: [[10, 40], [100, 120]] }])
+stack('flip-bottom-run', [{ fx: 'rain', C: P5, o: { flip: true, rate: 6 }, at: [[20, 99]] }, { fx: 'breathe', seq: CANE, o: { flip: true, waves: 1 }, at: [[100, 156]], lvl: 0.7 }], { frames: 300, every: 20 })
+stack('flip-over-flip', [{ fx: 'aurora', C: P5, o: { flip: true, wobble: 0.6 } }, { fx: 'fireflies', C: G3, o: { flip: true, count: 3, hold: 0.5 }, at: [[0, 60]] }, { fx: 'heartbeat', C: ['FF0010'], o: { flip: true, waves: 1 }, at: [[61, 61], [70, 90]] }], { frames: 300, every: 20 })
+
+// ---------- the newer effects' and settings' cases, a file each (golden_<name>.js exports a function
+// taking these helpers). opt.mod: a patched copy of fx.js to compare against (see FIXED, SNOW above).
+const fxPatched = (patch) => { const m = { exports: {} }; new Function('module', patch(fxSrc))(m); return m.exports }
+for (const f of require('fs').readdirSync(__dirname).filter(f => /^golden_\w+\.js$/.test(f)).sort())
+  require(path.join(__dirname, f))({ add, stack, seq, fxPatched, fxSrc, FX, P5, P3, P4, CANE, G3, SIMPLE_TOL, POS5, SP5, BG1, BG3, INF: FX.INF })
 
 // ---------------------------------------------------------------- run
 function xorshift(seed) {
@@ -442,6 +610,14 @@ function prep(src) {
   for (const h of look.bg || []) lines.push(`bg ${h}`)
   for (const x of look.pos || []) lines.push(`pos ${num(fr(x))}`)
   if (look.speed !== undefined) lines.push(`speed ${num(fr(look.speed))}`)
+  // Picture's own picture: the look's img, and the file the C++ side reads it from (see PicFiles)
+  if (look.img) {
+    const { id, w, h, data } = look.img
+    lines.push(`img ${id} ${w} ${h}`)
+    const file = Buffer.alloc(8 + data.length)
+    file.write('SPC1', 0, 'latin1'); file.writeUInt16LE(w, 4); file.writeUInt16LE(h, 6); Buffer.from(data).copy(file, 8)
+    lines.push(`pic ${id} ${file.toString('hex')}`)
+  }
   for (const [k, v] of Object.entries(look.o)) {
     if (k === 'glint') { for (const h of v) lines.push(`glint ${h}`); continue }
     if (k === 'w') { for (const x of v) lines.push(`w ${num(fr(x))}`); continue }
@@ -451,7 +627,9 @@ function prep(src) {
   }
   const o = {}
   for (const [k, v] of Object.entries(look.o)) o[k] = typeof v === 'number' ? fr(v) : Array.isArray(v) && typeof v[0] === 'number' ? v.map(fr) : v
-  for (const sp of [...(FX.SPEC[look.fx] || FX.SIMPLE[look.fx] || []), ...(FX.OSPEC[look.over] || []), ...FX.BGSPEC]) if (o[sp.k] === undefined) o[sp.k] = typeof sp.d === 'number' ? fr(sp.d) : sp.d
+  // (the old on/off "steps", and an old Pattern's blocks and fadeLen, are left for compile to turn into
+  // marquee, layout and soft, which it does only when those are not set)
+  for (const sp of [...(FX.SPEC[look.fx] || FX.SIMPLE[look.fx] || []), ...(FX.OSPEC[look.over] || []), ...FX.BGSPEC]) if (o[sp.k] === undefined && !(sp.k === 'marquee' && o.steps) && !(look.fx === 'spread' && ((sp.k === 'layout' && o.blocks) || (sp.k === 'soft' && o.fadeLen > 0)))) o[sp.k] = typeof sp.d === 'number' ? fr(sp.d) : sp.d
   for (const [k, v] of Object.entries(FALLBACK)) if (o[k] === undefined) o[k] = fr(v)
   const p = { ...look, o }
   if (look.pos) p.pos = look.pos.map(fr)
@@ -475,7 +653,7 @@ for (const c of cases) {
   }
   lines.push(`frames ${frames.length}`)
   for (const [t, dt, chk] of frames) {
-    ;(c.fixed ? FIXED : look.fx === 'snow' ? SNOW : FX).render(v, c.n, t, dt, s, p)
+    ;(c.mod || (c.fixed ? FIXED : look.fx === 'snow' ? SNOW : FX)).render(v, c.n, t, dt, s, p)
     lines.push(`f ${num(t)} ${num(dt)} ${chk}`)
     if (chk) lines.push(vals(v))
   }

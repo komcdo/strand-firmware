@@ -11,10 +11,12 @@
 //
 // Memory (ESP8266): the look is kept as its JSON text only. The layers are built from that text in
 // the effect's own frame, when the shared JSON buffer is free, so the settings of four layers never
-// have to be in memory at once (one strand::Config, ~1.5 KB, is on the heap only while building).
+// have to be in memory at once (one strand::Config, ~1.8 KB, is on the heap only while building).
 // The stack keeps the frame too, in the least memory that will do. Layers are added from the bottom
 // while they and the frame fit in the free heap less STRAND_HEAP_RESERVE; the ones that do not fit are
-// left out, and /json/info says how many are playing ("layers") of how many the look has ("of").
+// left out, and /json/info says how many are playing ("layers") of how many the look has ("of"). That
+// holds for the bottom layer too: one that does not fit leaves the lights dark (layers 0), because on
+// less the firmware stops answering the app, then stops the effect itself and at last throws the strip away.
 // What is free at that moment can be less than usual (a web request being answered holds a few KB),
 // so a look that did not fit whole is built again a little later, STRAND_REFIT_TRIES times at most
 // and only when more is free than there was; /json/info says "wait" until that is settled.
@@ -28,18 +30,37 @@
 //   {"strand":{"trig":{"set":{"id":"doorbell","rev":123,"secs":5,"keep":true,"lock":true,"bri":128,"off":true,"look":{...}}}}}
 //   {"strand":{"trig":{"del":"doorbell"}}}   {"strand":{"trig":{"key":"abc"}}}   (key "" = no key asked)
 // Each is kept in its own file (/st<slot>.json) and read when it fires, so they cost no memory until then.
+//
+// Pictures of your own (Picture's pattern "photo"): a look names its picture beside its colors,
+//   {"strand":{"fx":"picture","C":[...],"img":{"id":"0a1b2c3d","w":40,"h":120},"o":{"pattern":"photo","colors":"own","dur":30}}}
+// and the picture itself is a file here, /pic-<id>.rgb: "SPC1", w and h as uint16 little-endian, then h
+// rows of w x 3 bytes RGB, top row first (w <= 300, h <= 480). The app uploads it with the firmware's own
+//   POST /upload   (multipart/form-data, one file part whose filename is "/pic-<id>.rgb")
+// which stores it under that name. The engine keeps the file open while the look plays and reads only the
+// two rows it is blending; a look whose picture is missing (or not whole) plays dark for that layer and
+// looks for the file again every 50 frames, so it may arrive after the look.
+// /json/info lists the pictures here, strand.pics: [{"id":"0a1b2c3d","w":40,"h":120,"kb":15}, ...] ("bad":true
+// on one that is not whole, which plays dark), and strand.fsFree, the free room in the file system in KB (1024 bytes). The app deletes one with
+//   {"strand":{"pics":{"del":"0a1b2c3d"}}}    (or "del":["0a1b2c3d","..."])
+// which closes it first if a playing look has it open.
 // What the lights go back to is the saved look (/strand.json) with the on/off and brightness they had.
 // A look, on/off or brightness set from outside while a trigger plays becomes what "back" means.
 #include "wled.h"
 #include "engine/strand_engine.h"
 
-#define STRAND_ENGINE_VERSION 4     // reported as strand.v in /json/info; the app reads it to know what a controller can play
+#define STRAND_ENGINE_VERSION 6     // reported as strand.v in /json/info; the app reads it to know what a controller can play
 
-// Heap that stays free for the rest of the firmware when layers are added. Below MIN_HEAP_SIZE the
-// firmware's own allocations start to fail, and after 15 s under MIN_HEAP_SIZE - 1 KB it stops every
-// effect; the 512 on top is for the allocator's own bytes and what a web request holds for a moment.
+// Heap that stays free for the rest of the firmware when layers are added. The web server takes no new
+// connection while less than WLED_REQUEST_MIN_HEAP is free (it answers 503, or nothing at all), and
+// answering one request holds about 3.5 KB on the ESP8266 (the request, the reply's buffer and the
+// network stack's copy of it): with this much free, one request is answered while another can still
+// come in. Below MIN_HEAP_SIZE the firmware's own allocations start to fail; under MIN_HEAP_SIZE - 1 KB
+// for 15 s it stops every effect, for 30 s it drops its segments, and for 45 s it throws the whole
+// strip away (measured 2026-12-17: bloom, 9.5 KB on 157 lights, left 8.2 KB and the controller stopped
+// answering; it does not fit an ESP8266 at that length now). The bottom layer is held to it too: it used
+// to be taken whatever was left.
 #ifndef STRAND_HEAP_RESERVE
-#define STRAND_HEAP_RESERVE (MIN_HEAP_SIZE + 512)
+#define STRAND_HEAP_RESERVE (WLED_REQUEST_MIN_HEAP + 3584 > MIN_HEAP_SIZE + 512 ? WLED_REQUEST_MIN_HEAP + 3584 : MIN_HEAP_SIZE + 512)
 #endif
 // Longest look (as JSON text) that is taken. The text stays on the heap, and it has to fit the
 // firmware's JSON buffer again when the layers are built from it.
@@ -74,6 +95,225 @@ static bool bootDone = false;
 static uint32_t snapAt = 0, bootSaveAt = 0;
 static int16_t written[3] = { -1, -1, -1 }; // what BOOT_FILE holds
 static const char _data_FX_MODE_STRAND[] PROGMEM = "Strand@;;;01";
+
+// ---- pictures of your own ----
+#define STRAND_PIC_DEL_MAX 4
+static char picDel[STRAND_PIC_DEL_MAX][9];  // asked to be deleted, done in loop()
+static uint8_t nPicDel = 0;
+struct PicInfo { uint32_t id; uint16_t w, h, kb; bool bad; };
+static PicInfo* pics = nullptr;             // the pictures here, for /json/info (see scanPictures)
+static uint8_t nPics = 0;
+static bool picsScanned = false;
+static size_t picsUsed = 0;                 // fsBytesUsed when they were listed
+static bool picIdOk(const char* id) {
+  if (!id || strlen(id) != 8) return false;
+  for (uint8_t i = 0; i < 8; i++) if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return false;
+  return true;
+}
+// ---- diagnostics: why the controller last restarted, and how low the heap has been ----
+// /json/info strand.rst: {"why": reset reason, and for a crash "exc" (exccause), "epc" (epc1), "addr"
+// (excvaddr), "oom": the caller and size of the last allocation that failed before it, "trace": code
+// addresses found on the stack at the crash, innermost first (decode with xtensa-lx106-elf-addr2line -e firmware.elf)}.
+// strand.minHeap: the least free heap seen since the start (sampled every frame, loop and web reply);
+// strand.maxBlk: the largest free block now; strand.shed: times the layers were given back because the heap
+// stayed too low (see loop()), when there were any.
+static uint32_t minHeap = UINT32_MAX;
+static uint32_t noSegSince = 0;          // when the firmware was first seen without segments (see loop())
+#define STRAND_LOW_HEAP_SECS 8       // seconds in a row under the firmware's low-heap line before the layers are given back (it acts at 15)
+#define STRAND_SHED_REBUILD_MS 5000  // and built again this long after
+static uint32_t heapCheckAt = 0;
+static uint8_t lowHeapSecs = 0;
+static uint16_t sheds = 0;              // times the layers were given back for want of heap (strand.shed in /json/info)
+static inline void noteHeap() { const uint32_t f = getFreeHeapSize(); if (f < minHeap) minHeap = f; }
+#ifdef ESP8266
+// Written by the core's crash handler into RTC memory, which lives through the restart. Words 32..34 of
+// it are the firmware's own boot-loop counters; the first 32 belong to the updater.
+#define STRAND_RTC_CRASH 40
+#define STRAND_CRASH_MAGIC 0x53544331u      // "STC1"
+#define STRAND_TRACE_N 16
+enum { CR_MAGIC, CR_REASON, CR_EXC, CR_EPC, CR_VADDR, CR_FAILAT, CR_FAILSZ, CR_N, CR_TRACE };
+extern "C" void* umm_last_fail_alloc_addr;
+extern "C" int umm_last_fail_alloc_size;
+extern "C" void custom_crash_callback(struct rst_info* info, uint32_t stack, uint32_t stack_end) {
+  volatile uint32_t* m = RTC_USER_MEM + STRAND_RTC_CRASH;
+  m[CR_REASON] = info->reason; m[CR_EXC] = info->exccause; m[CR_EPC] = info->epc1; m[CR_VADDR] = info->excvaddr;
+  m[CR_FAILAT] = (uint32_t)umm_last_fail_alloc_addr; m[CR_FAILSZ] = (uint32_t)umm_last_fail_alloc_size;
+  uint32_t n = 0;
+  for (uint32_t p = stack & ~3u; p + 4 <= stack_end && n < STRAND_TRACE_N; p += 4) {
+    const uint32_t v = *(const uint32_t*)p;
+    if ((v >= 0x40200000u && v < 0x40300000u) || (v >= 0x40100000u && v < 0x40108000u)) m[CR_TRACE + n++] = v;
+  }
+  m[CR_N] = n;
+  m[CR_MAGIC] = STRAND_CRASH_MAGIC;
+}
+// The restart this usermod asks for when the firmware has thrown its segments away (see loop()), kept the same way
+#define STRAND_RESTART_NO_SEGMENTS 250
+static void noteRestart() {
+  volatile uint32_t* m = RTC_USER_MEM + STRAND_RTC_CRASH;
+  m[CR_REASON] = STRAND_RESTART_NO_SEGMENTS;
+  for (uint8_t i = CR_EXC; i <= CR_N; i++) m[i] = 0;
+  m[CR_MAGIC] = STRAND_CRASH_MAGIC;
+}
+static uint32_t crash[CR_TRACE + STRAND_TRACE_N];   // what the handler left, read once at the start
+static bool haveCrash = false;
+static void readCrash() {
+  volatile uint32_t* m = RTC_USER_MEM + STRAND_RTC_CRASH;
+  const uint32_t why = ESP.getResetInfoPtr()->reason;
+  // only if this start came from that crash (a power cut leaves RTC memory as noise)
+  if (m[CR_MAGIC] == STRAND_CRASH_MAGIC && (why == REASON_EXCEPTION_RST || why == REASON_SOFT_WDT_RST || why == REASON_SOFT_RESTART || why == REASON_WDT_RST)) {
+    for (uint8_t i = 0; i < CR_TRACE + STRAND_TRACE_N; i++) crash[i] = m[i];
+    if (crash[CR_N] > STRAND_TRACE_N) crash[CR_N] = STRAND_TRACE_N;
+    haveCrash = true;
+  }
+  m[CR_MAGIC] = 0;
+}
+#endif
+static void hexOut(JsonObject o, const __FlashStringHelper* k, uint32_t v) { char b[11]; sprintf_P(b, PSTR("0x%08x"), (unsigned)v); o[k] = b; }
+static void addResetInfo(JsonObject s) {
+  JsonObject r = s.createNestedObject(F("rst"));
+#ifdef ESP8266
+  const rst_info* ri = ESP.getResetInfoPtr();
+  r[F("why")] = ri->reason;   // 0 power on, 1 hardware watchdog, 2 exception, 3 software watchdog, 4 restart, 5 deep sleep, 6 reset pin
+  if (ri->reason == REASON_EXCEPTION_RST || ri->reason == REASON_SOFT_WDT_RST || ri->reason == REASON_WDT_RST) {
+    r[F("exc")] = ri->exccause;
+    hexOut(r, F("epc"), ri->epc1);
+    hexOut(r, F("addr"), ri->excvaddr);
+  }
+  if (haveCrash) {
+    // as the crash handler saw it: 254 = abort/panic (e.g. out of memory in new), 253 = stack smashing;
+    // 250 = no crash: restarted by loop() because the firmware's heap guard had thrown the segments away
+    r[F("crash")] = crash[CR_REASON];
+    if (crash[CR_REASON] != ri->reason && crash[CR_REASON] != STRAND_RESTART_NO_SEGMENTS) { r[F("exc")] = crash[CR_EXC]; hexOut(r, F("epc"), crash[CR_EPC]); hexOut(r, F("addr"), crash[CR_VADDR]); }
+    if (crash[CR_FAILAT]) { hexOut(r, F("oom"), crash[CR_FAILAT]); r[F("oomSz")] = crash[CR_FAILSZ]; }
+    if (crash[CR_N]) {
+      JsonArray tr = r.createNestedArray(F("trace"));
+      for (uint32_t i = 0; i < crash[CR_N]; i++) { char b[11]; sprintf_P(b, PSTR("0x%08x"), (unsigned)crash[CR_TRACE + i]); tr.add(b); }
+    }
+  }
+#else
+  r[F("why")] = (int)esp_reset_reason();   // esp_reset_reason_t: 1 power on, 3 restart, 4 panic, 5 interrupt watchdog, 6 task watchdog, 7 other watchdog, 9 brownout
+#endif
+}
+
+// ---- the reset log: /strand-resets.txt, kept through power cuts ----
+// Every start that was not a plain one (power on, reset pin, update or asked-for restart) is added to it:
+// the reset reason, for a crash exccause, epc1, excvaddr and depc, and what the controller was doing
+// before it, from a note this usermod keeps in RTC memory every 10 s: uptime, the least free heap seen,
+// the main segment's effect and the layers playing (of those asked). /json/info strand.resets lists the
+// last STRAND_RESETS_MAX, newest first, and strand.crashes counts them since the log was last cleared:
+//   {"strand":{"resets":{"clear":true}}}
+// The file is "<count>\n" and then one entry (a JSON object) a line, newest first; it is read only while
+// /json/info is being answered, and written once at the start (and when cleared).
+#define STRAND_RESETS_MAX 10
+#define STRAND_NOTE_MS 10000
+static const char RESETS_FILE[] PROGMEM = "/strand-resets.txt";
+struct RunNote { uint32_t magic, up, minHeap, fx, layers; };   // layers: playing | asked << 8
+#define STRAND_NOTE_MAGIC 0x53544e31u   // "STN1"
+#ifdef ESP8266
+static volatile RunNote& runNote = *(volatile RunNote*)(RTC_USER_MEM + 72);   // after the crash record (40..63)
+#else
+RTC_NOINIT_ATTR static RunNote runNoteStore;
+static volatile RunNote& runNote = runNoteStore;
+#endif
+static uint32_t noteAt = 0;
+static bool clearResets = false;          // asked for in a request, done in loop()
+static void writeRunNote(uint32_t fx, uint32_t layers) {
+  runNote.up = millis() / 1000; runNote.minHeap = minHeap; runNote.fx = fx; runNote.layers = layers;
+  runNote.magic = STRAND_NOTE_MAGIC;
+}
+// At the start: what the last run left, and whether this start goes in the log.
+static void logReset() {
+  RunNote before = { runNote.magic, runNote.up, runNote.minHeap, runNote.fx, runNote.layers };
+  runNote.magic = 0;
+  const bool noted = before.magic == STRAND_NOTE_MAGIC;
+  char e[300];
+  int k = 0;
+#ifdef ESP8266
+  const rst_info* ri = ESP.getResetInfoPtr();
+  uint32_t why = ri->reason;
+  const bool crashed = why == REASON_WDT_RST || why == REASON_EXCEPTION_RST || why == REASON_SOFT_WDT_RST;
+  if (!crashed && !haveCrash) return;     // power on, reset pin, deep sleep, a restart that was asked for
+  if (haveCrash && crash[CR_REASON] != why) why = crash[CR_REASON];   // 254 abort (out of memory in new), 253 stack, 250 see loop()
+  const bool fromHandler = haveCrash && crash[CR_REASON] != STRAND_RESTART_NO_SEGMENTS;
+  k = snprintf_P(e, sizeof e, PSTR("{\"why\":%u"), (unsigned)why);
+  if (crashed || fromHandler) {
+    const uint32_t exc = fromHandler ? crash[CR_EXC] : ri->exccause, epc = fromHandler ? crash[CR_EPC] : ri->epc1;
+    const uint32_t va = fromHandler ? crash[CR_VADDR] : ri->excvaddr;
+    k += snprintf_P(e + k, sizeof e - k, PSTR(",\"exc\":%u,\"epc\":\"0x%08x\",\"addr\":\"0x%08x\",\"depc\":\"0x%08x\""),
+                    (unsigned)exc, (unsigned)epc, (unsigned)va, (unsigned)ri->depc);
+  }
+  if (haveCrash && crash[CR_FAILAT]) k += snprintf_P(e + k, sizeof e - k, PSTR(",\"oom\":\"0x%08x\",\"oomSz\":%u"), (unsigned)crash[CR_FAILAT], (unsigned)crash[CR_FAILSZ]);
+  if (haveCrash && crash[CR_N]) {          // the first few code addresses on the stack (all of them: strand.rst.trace, this start only)
+    k += snprintf_P(e + k, sizeof e - k, PSTR(",\"trace\":["));
+    for (uint32_t i = 0; i < crash[CR_N] && i < 4; i++) k += snprintf_P(e + k, sizeof e - k, PSTR("%s\"0x%08x\""), i ? "," : "", (unsigned)crash[CR_TRACE + i]);
+    k += snprintf_P(e + k, sizeof e - k, PSTR("]"));
+  }
+#else
+  const int why = (int)esp_reset_reason();
+  if (why != ESP_RST_PANIC && why != ESP_RST_INT_WDT && why != ESP_RST_TASK_WDT && why != ESP_RST_WDT && why != ESP_RST_BROWNOUT) return;
+  k = snprintf_P(e, sizeof e, PSTR("{\"why\":%d"), why);
+#endif
+  if (noted) k += snprintf_P(e + k, sizeof e - k, PSTR(",\"up\":%u,\"minHeap\":%u,\"fx\":%u,\"layers\":%u,\"of\":%u"),
+                             (unsigned)before.up, (unsigned)before.minHeap, (unsigned)before.fx, (unsigned)(before.layers & 255), (unsigned)(before.layers >> 8));
+  if (k > (int)sizeof e - 2) k = sizeof e - 2;
+  e[k++] = '}'; e[k] = 0;
+  // the old log: its count and its newest entries, after this one
+  uint32_t count = 0;
+  String rest;
+  File f = WLED_FS.open(FPSTR(RESETS_FILE), "r");
+  if (f) {
+    count = f.readStringUntil('\n').toInt();
+    for (uint8_t n = 1; n < STRAND_RESETS_MAX && f.available(); n++) {
+      String line = f.readStringUntil('\n');
+      if (line.length() > 1) { rest += line; rest += '\n'; }
+    }
+    f.close();
+  }
+  f = WLED_FS.open(FPSTR(RESETS_FILE), "w");
+  if (!f) return;
+  f.printf("%u\n%s\n", (unsigned)(count + 1), e);
+  f.print(rest);
+  f.close();
+}
+// strand.resets and strand.crashes, from the file
+static void addResets(JsonObject s) {
+  uint32_t count = 0;
+  String list = F("[");
+  File f = WLED_FS.open(FPSTR(RESETS_FILE), "r");
+  if (f) {
+    count = f.readStringUntil('\n').toInt();
+    for (uint8_t n = 0; n < STRAND_RESETS_MAX && f.available(); n++) {
+      String line = f.readStringUntil('\n');
+      if (line.length() < 2 || line[0] != '{') continue;
+      if (list.length() > 1) list += ',';
+      list += line;
+    }
+    f.close();
+  }
+  list += ']';
+  s[F("crashes")] = count;
+  s[F("resets")] = serialized(list);   // (copied into the reply's buffer)
+}
+
+static void picFileName(const char* id, char* out) { sprintf_P(out, PSTR("/pic-%s.rgb"), id); }
+// The engine's pictures, from WLED_FS (strand::PicFiles): a File on the heap a picture being played
+static void* picOpen(const char* id, uint32_t* size) {
+  if (!picIdOk(id)) return nullptr;
+  char name[20]; picFileName(id, name);
+  if (!WLED_FS.exists(name)) return nullptr;      // (the ESP32 logs an error for opening a file that isn't there)
+  File* f = new (std::nothrow) File(WLED_FS.open(name, "r"));
+  if (!f) return nullptr;
+  if (!*f) { delete f; return nullptr; }
+  *size = f->size();
+  return f;
+}
+static bool picRead(void* h, uint32_t pos, uint8_t* buf, uint32_t len) {
+  File* f = (File*)h;
+  if (f->position() != pos && !f->seek(pos)) return false;   // rows are mostly read in order: no seek then
+  return (uint32_t)f->read(buf, len) == len;
+}
+static void picClose(void* h) { File* f = (File*)h; f->close(); delete f; }
+static const strand::PicFiles PIC_FILES = { picOpen, picRead, picClose };
 
 // ---- triggers ----
 #define STRAND_TRIGGERS 8
@@ -132,6 +372,8 @@ static void readLook(JsonObject s, strand::Config& cfg) {
     }
   }
   cfg.setSpeed(s["speed"] | 1.f);     // each layer runs on its own clock; 0 and below count as 1
+  JsonObject img = s["img"];            // Picture's own picture: its pixels are in /pic-<id>.rgb
+  if (!img.isNull()) cfg.setImage(img["id"] | "", img["w"] | 0, img["h"] | 0);
 }
 
 // Adds one layer: the look, the lights it covers and its level.
@@ -160,15 +402,18 @@ static void addLayer(JsonObject s, strand::Config& cfg) {
 // (whatever was playing keeps playing). True: done, with as many layers as fit, possibly none.
 static bool buildStack(uint16_t n) {
   if (jsonBufferLock) return false;               // a request is being answered: don't wait for it inside a frame
-  if (!requestJSONBufferLock(JSON_LOCK_UNKNOWN)) return false;
   stack.begin(n);                                 // gives the old layers and their frame back first
+  // ~1.8 KB in one piece: when the heap has no such piece right now, try again in a moment (dark till then)
   strand::Config* cfg = (strand::Config*)malloc(sizeof(strand::Config));
-  if (cfg && !deserializeJson(*pDoc, lookJson)) { // the text stays as it is: strings are copied into the buffer
+  if (!cfg) { buildAt = millis() + 250; if (!buildAt) buildAt = 1; return false; }
+  if (!requestJSONBufferLock(JSON_LOCK_UNKNOWN)) { free(cfg); return false; }
+  if (!deserializeJson(*pDoc, lookJson)) {        // the text stays as it is: strings are copied into the buffer
     // what the layers and the frame may take: what is free now (plus cfg, which goes back when this is done)
-    // less the reserve. The bottom layer is taken whatever this says, so a plain look plays as it always did.
+    // less the reserve, the bottom layer included
     const size_t freeNow = getFreeHeapSize() + sizeof(strand::Config);
     refitFree = freeNow;
-    stack.begin(n, freeNow > STRAND_HEAP_RESERVE ? freeNow - STRAND_HEAP_RESERVE : 1);
+    const size_t budget = freeNow > STRAND_HEAP_RESERVE ? freeNow - STRAND_HEAP_RESERVE : 1;
+    stack.begin(n, budget, false, budget);
     JsonObject root = pDoc->as<JsonObject>();
     JsonArray layers = root["layers"].as<JsonArray>();
     if (layers.isNull()) addLayer(root, *cfg);
@@ -233,6 +478,7 @@ static void mode_strand(void) {
     for (uint16_t k = 0; k < m; k++) SEGMENT.setPixelColor(i + k, RGBW32(rgb[k * 3], rgb[k * 3 + 1], rgb[k * 3 + 2], 0));
   }
   renderUs = micros() - t0;
+  noteHeap();
 }
 
 static uint32_t textHash(const String& s) {
@@ -322,13 +568,59 @@ static void onTriggerRequest(AsyncWebServerRequest* request) {
 class StrandEngineUsermod : public Usermod {
 public:
   void setup() override {
+#ifdef ESP8266
+    readCrash();
+#endif
+    logReset();
+    strand::setPicFiles(&PIC_FILES);
     strandFx = strip.addEffect(255, &mode_strand, _data_FX_MODE_STRAND);
     loadSaved();
     loadTriggers();
+    scanPictures();
     server.on(F("/trigger"), HTTP_ANY, onTriggerRequest);
   }
 
   void loop() override {
+    noteHeap();
+    // The firmware's last resort after 45 s of too little heap (wled.cpp, "Heap panic") makes the strip
+    // again without any segment, and without this effect: nothing lights again and the next thing that
+    // looks at the main segment reads through a null pointer (that was the restart of 2026-12-17:
+    // exception 28 at address 0x1c in snapshot()). A clean restart brings the lights and the look back.
+    // (Only once it has lasted: on the ESP32 a request's task can hold the list empty for a moment while it
+    // makes it again, as an update does before it starts.)
+    if (!strip.getSegmentsNum()) {
+      if (!noSegSince) noSegSince = millis() | 1;
+      else if (millis() - noSegSince > 3000 && !doReboot) {
+        stopPlaying();
+#ifdef ESP8266
+        noteRestart();                            // strand.rst.crash 250 after it
+#endif
+        doReboot = true;
+      }
+      return;
+    }
+    noSegSince = 0;
+    if (millis() - noteAt >= STRAND_NOTE_MS) {
+      noteAt = millis();
+      writeRunNote(strip.getMainSegment().mode, stack.layers() | (uint32_t)stack.asked() << 8);
+    }
+    if (clearResets) { clearResets = false; WLED_FS.remove(FPSTR(RESETS_FILE)); }
+    // Too little heap for too long (the web server's requests, on top of the layers): give the layers back
+    // before the firmware's own guard does it its way (after 15 s under MIN_HEAP_SIZE - 1 KB it sets every
+    // segment to a plain color and the look is gone). The look's text stays; its layers are built again
+    // in a few seconds, as many as fit then.
+    if (millis() - heapCheckAt >= 1000) {
+      heapCheckAt = millis();
+      lowHeapSecs = getFreeHeapSize() < MIN_HEAP_SIZE - 1024 ? lowHeapSecs + 1 : 0;
+      if (lowHeapSecs >= STRAND_LOW_HEAP_SECS && stack.size()) {
+        stopPlaying();
+        refitting = false; refitAt = 0;
+        buildAt = millis() + STRAND_SHED_REBUILD_MS;
+        if (!buildAt) buildAt = 1;
+        lowHeapSecs = 0;
+        sheds++;
+      }
+    }
     // only once the look has played (see readFromJsonState)
     if (saveAt && (long)(millis() - saveAt) >= 0 && played) { save(); saveAt = 0; }
     // The start-up preset is applied from the main loop, at a time that varies with Wi-Fi and storage:
@@ -350,13 +642,19 @@ public:
     // while a trigger plays, what is on is not what a power cut should come back to
     if (bootSaveAt && (long)(millis() - bootSaveAt) >= 0) { bootSaveAt = 0; if (!trigOn) writeBoot(); }
     handleTriggers();
+    deletePictures();
+    if (!picsScanned || picsUsed != fsBytesUsed) scanPictures();
   }
 
   void addToJsonInfo(JsonObject& root) override {
     JsonObject s = root.createNestedObject(F("strand"));
     // engine version: 2 adds color weights (o.w) everywhere and five more effects;
     // 3 adds the background layer (bg colors, bgMove, bgSpeed, bgRoom);
-    // 4 adds layers ({"layers":[...]} with at, lvl and a speed each) and the effects solid, gradient, static and blends
+    // 4 adds layers ({"layers":[...]} with at, lvl and a speed each) and the effects solid, gradient, static and blends;
+    // 5 adds the settings that bring every effect up to Twinkle's depth: warm fade (cool) on most effects, run
+    // from the other end (flip), out of step, length, speed, size and brightness variety, aurora's crest, wobble
+    // and blend, wicks' density and flame size, wipe's pace and clear, fire's colors, fireflies' hold, fade tail
+    // and fixed colors, eyes' fade-out and blink length, snow's wind, drip's splash size and rain's drop size
     s[F("v")] = STRAND_ENGINE_VERSION;
     s[F("fx")] = strandFx;
     s[F("us")] = renderUs;
@@ -376,6 +674,13 @@ public:
     t[F("key")] = trigKey[0] != 0;
     JsonObject stored = t.createNestedObject(F("t"));     // the triggers kept here: id to the revision it was stored with
     for (uint8_t i = 0; i < STRAND_TRIGGERS; i++) if (trigs[i].used) stored[trigs[i].id] = trigs[i].rev;
+    listPictures(s);
+    noteHeap();
+    s[F("minHeap")] = minHeap;
+    s[F("maxBlk")] = getContiguousFreeHeap();
+    if (sheds) s[F("shed")] = sheds;
+    addResetInfo(s);
+    addResets(s);
   }
 
   void addToJsonState(JsonObject& root) override {
@@ -387,11 +692,16 @@ public:
     if (s.isNull()) return;
     JsonObject tc = s[F("trig")];
     if (!tc.isNull()) { triggerCommand(tc); return; }
+    JsonObject rc = s[F("resets")];
+    if (!rc.isNull()) { if (rc[F("clear")] | false) clearResets = true; return; }
+    JsonObject pc = s[F("pics")];
+    if (!pc.isNull()) { picturesCommand(pc); return; }
     // a look from outside while a trigger plays: the trigger is over, and this is what is on now
     trigOn = false;
     const uint32_t before = haveLook ? textHash(lookJson) : 0;
     if (!takeLook(s)) return;
     // Play it on the main segment (single strand), unless this state also picks another effect.
+    if (!strip.getSegmentsNum()) return;            // (the firmware threw its segments away: see loop())
     Segment& seg = strip.getMainSegment();
     if (seg.mode != strandFx) seg.setMode(strandFx);
     stateChanged = true;
@@ -408,6 +718,97 @@ public:
   }
 
 private:
+  // ---- pictures of your own ----
+
+  // {"del":"<id>"} or {"del":["<id>",...]}: deleted in loop(), not inside the request
+  void picturesCommand(JsonObject pc) {
+    JsonVariant d = pc[F("del")];
+    auto ask = [](const char* id) {
+      if (!picIdOk(id) || nPicDel >= STRAND_PIC_DEL_MAX) return;
+      for (uint8_t i = 0; i < nPicDel; i++) if (!strcmp(picDel[i], id)) return;
+      memcpy(picDel[nPicDel++], id, 9);
+    };
+    if (d.is<const char*>()) ask(d.as<const char*>());
+    else for (JsonVariant x : d.as<JsonArray>()) if (x.is<const char*>()) ask(x.as<const char*>());
+  }
+
+  // Deletes the pictures asked for. One the playing look uses is let go of first (its layers are built
+  // again in the next frame, without it: dark there).
+  void deletePictures() {
+    if (!nPicDel) return;
+    for (uint8_t i = 0; i < nPicDel; i++) {
+      // the layers playing may have it open: the look's own, or the one before it when a new look has
+      // arrived and is not built yet (a picture deleted and a look sent straight after)
+      if (stack.size() && (needBuild || (haveLook && lookJson.indexOf(picDel[i]) >= 0))) stopPlaying();
+      char name[20]; picFileName(picDel[i], name);
+      WLED_FS.remove(name);
+    }
+    nPicDel = 0;
+    updateFSInfo();
+  }
+
+  // strand.pics: each /pic-<id>.rgb here, its size as its header says and its KB; strand.fsFree: free KB.
+  // From a list kept here (scanPictures): walking the file system, which opens every file in it, took
+  // ~150 ms of each /json/info reply, inside the network code.
+  static void listPictures(JsonObject s) {
+    JsonArray list = s.createNestedArray(F("pics"));
+    for (uint8_t i = 0; i < nPics; i++) {
+      const PicInfo& q = pics[i];
+      JsonObject p = list.createNestedObject();
+      char id[9]; sprintf_P(id, PSTR("%08x"), (unsigned)q.id);
+      p[F("id")] = id;
+      p[F("w")] = q.w;
+      p[F("h")] = q.h;
+      p[F("kb")] = q.kb;
+      if (q.bad) p[F("bad")] = true;   // not whole (an upload that broke off, or the room ran out): upload it again
+    }
+    s[F("fsFree")] = (uint32_t)(fsBytesTotal > fsBytesUsed ? (fsBytesTotal - fsBytesUsed) / 1024 : 0);
+  }
+
+  // Makes the list again, in loop(): at the start and whenever the file system's use changes (a picture
+  // uploaded or deleted: the firmware updates fsBytesUsed after either).
+  static void scanPictures() {
+    picsUsed = fsBytesUsed;
+    picsScanned = true;
+    uint8_t n = 0;
+    File dir = WLED_FS.open("/", "r");
+    if (!dir) { nPics = 0; return; }
+    for (int pass = 0; pass < 2; pass++) {       // count, then fill a list of just that length
+      if (pass) {
+        free(pics); pics = nullptr; nPics = 0;
+        if (!n) break;
+        pics = (PicInfo*)malloc(n * sizeof(PicInfo));
+        if (!pics) break;
+        dir.rewindDirectory();
+      }
+      uint8_t k = 0;
+      File f = dir.openNextFile();
+      while (f) {
+        const char* nm = f.name();
+        if (nm[0] == '/') nm++;
+        uint8_t hd[8];
+        if (strlen(nm) == 16 && !strncmp(nm, "pic-", 4) && !strcmp(nm + 12, ".rgb")) {
+          char id[9]; memcpy(id, nm + 4, 8); id[8] = 0;
+          if (picIdOk(id) && f.read(hd, 8) == 8 && !memcmp(hd, "SPC1", 4) && k < 255) {
+            if (pass && k < n) {
+              PicInfo& q = pics[k];
+              q.id = strtoul(id, nullptr, 16);
+              q.w = hd[4] | hd[5] << 8;
+              q.h = hd[6] | hd[7] << 8;
+              q.kb = (uint16_t)((f.size() + 1023) / 1024);
+              q.bad = f.size() != 8 + (uint32_t)q.w * q.h * 3;
+            }
+            k++;
+          }
+        }
+        f.close();
+        f = dir.openNextFile();
+      }
+      if (!pass) n = k; else nPics = k < n ? k : n;
+    }
+    dir.close();
+  }
+
   // ---- triggers ----
 
   // {"set":{...}}, {"del":"id"} or {"key":"..."} from the app. Files are written in loop(), not here.
@@ -543,7 +944,7 @@ private:
 
   // Plays the trigger in a slot. False: the JSON buffer is busy, try again in the next loop.
   bool fire(uint8_t slot, int32_t secsAsked, int32_t colorAsked) {
-    if (slot >= STRAND_TRIGGERS || !trigs[slot].used) return true;
+    if (slot >= STRAND_TRIGGERS || !trigs[slot].used || !strip.getSegmentsNum()) return true;
     if (jsonBufferLock) return false;
     Segment& seg = strip.getMainSegment();
     if (!trigOn) {
@@ -640,9 +1041,11 @@ private:
     stopPlaying();
     played = false;
     loadSaved();
-    Segment& seg = strip.getMainSegment();
-    if (baseStrand && haveLook) { if (seg.mode != strandFx) seg.setMode(strandFx); }
-    else if (baseMode != strandFx && seg.mode != baseMode) seg.setMode(baseMode);
+    if (strip.getSegmentsNum()) {
+      Segment& seg = strip.getMainSegment();
+      if (baseStrand && haveLook) { if (seg.mode != strandFx) seg.setMode(strandFx); }
+      else if (baseMode != strandFx && seg.mode != baseMode) seg.setMode(baseMode);
+    }
     if (baseOn) bri = baseBri;
     else { briLast = baseBri; bri = 0; }
     selfChange = true;
@@ -660,7 +1063,7 @@ private:
   }
 
   static void snapshot(int16_t* s) {
-    s[0] = haveLook && strip.getMainSegment().mode == strandFx;
+    s[0] = haveLook && strip.getSegmentsNum() && strip.getMainSegment().mode == strandFx;
     s[1] = bri > 0;
     s[2] = bri ? bri : briLast;
   }
@@ -681,7 +1084,7 @@ private:
     if (!f) return;
     written[0] = f.parseInt(); written[1] = f.parseInt(); written[2] = f.parseInt();
     f.close();
-    if (written[0] != 1 || !haveLook || written[2] < 1 || written[2] > 255) return;
+    if (written[0] != 1 || !haveLook || written[2] < 1 || written[2] > 255 || !strip.getSegmentsNum()) return;
     Segment& seg = strip.getMainSegment();
     if (seg.mode != strandFx) seg.setMode(strandFx);
     briLast = (byte)written[2];
