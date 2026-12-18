@@ -38,7 +38,7 @@ EOF
 
 # The app carries the two commonest boards and fetches the rest from the release of this repository
 # named below, checking each file against the sizes and sums in its copy of the list.
-RELEASE=2026.12.17
+RELEASE=2026.12.17.2
 BUNDLED="strand-esp8266.bin strand-esp32.bin"
 APP=../android/app/src/main/assets/firmware
 if [ -d ../android ]; then

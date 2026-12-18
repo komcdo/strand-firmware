@@ -94,7 +94,7 @@ static const char BOOT_FILE[] PROGMEM = "/strand-boot.txt";
 static bool bootDone = false;
 static uint32_t snapAt = 0, bootSaveAt = 0;
 static int16_t written[3] = { -1, -1, -1 }; // what BOOT_FILE holds
-static const char _data_FX_MODE_STRAND[] PROGMEM = "Strand@;;;01";
+static const char _data_FX_MODE_STRAND[] PROGMEM = "Strand LED@;;;01";
 
 // ---- pictures of your own ----
 #define STRAND_PIC_DEL_MAX 4

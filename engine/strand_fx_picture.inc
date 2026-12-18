@@ -14,12 +14,16 @@
 //  * Edge softness (fx.js pictureSoftFast): taps, whole rows of 3 keys a light (at -d, 0 and +d lights),
 //    read at rows kH, H = max(1.5 soft, 1), and averaged over a window of 7.5 soft rows centred on now,
 //    each tap weighted by how much of its span [kH - H/2, kH + H/2] the window covers. A tap's keys are
-//    5 bits each (dark, a palette index, or one of tartan's pairs), 3 to a 16-bit word: 2 bytes a light
-//    a tap. At most 6 taps carry weight (a tap whose share is under 1e-5 counts as none), plus one
-//    being read ahead: 7 taps, 2.2 KB at 157 lights. The taps ahead are read in the free slots a slice a
-//    frame, a quarter more than the window uses up on average (each slice a stretch of a sweep along the
-//    strand, so the caches keep hitting); a tap that is needed and not whole (the first frame, a jump in
-//    t) is read at once. The
+//    4 bits each (dark or a palette index: 2 lights in 3 bytes), or for tartan's pairs (and more than 15
+//    colors) 5 bits each, 3 to a 16-bit word. At most 6 taps carry weight (a tap whose share is under 1e-5
+//    counts as none), plus one being read ahead: 7 taps, 1.7 KB at 157 lights (2.2 KB for tartan).
+//    The tap ahead is read in the free slot over the frames before the window reaches it, the same
+//    share each frame (by its deadline: the frames until then, at this frame's dt), each slice a stretch
+//    of a sweep along the strand, so the caches keep hitting; a tap that is needed and not whole (the
+//    first frame, a jump in t) is read at once. That reading is about 3n samples every H rows, 9,000 a
+//    second at 157 lights and soft 0.7 whatever the frame rate, so camo and its sample loop run from RAM
+//    (picTapRead, PicSampler::camo), and camo's shape noise stops adding octaves once the ones left
+//    can't change the answer (pfbm3Above). The
 //    sum is in integers: the palette scaled to 14 bits, the weights to 14 bits.
 //  * The Voronoi-like patterns (glass, leopard, tie-dye) keep their 3x3 cell neighbourhood (points,
 //    sizes, salts) until the sample moves to another cell. Glass compares squared distances; leopard
@@ -113,6 +117,31 @@ STRAND_HOT int32_t pfbmQ(PicNoise* c, F x, F y, int32_t s, int oct) {
 STRAND_HOT inline F pfbmC(PicNoise* c, F x, F y, int32_t s, int oct) { return F(pfbmQ(c, x, y, s, oct) - 0x800000) * Q24_INV; }
 // a threshold as a fraction in 1/2^24: v > q for v < 2^24 is vQ > qQ
 inline int32_t thrQ(float q) { return (int32_t)(q * 16777216.0f); }
+// pfbmQ(.., 3) > thrQ(q) as a bound on the octaves' sum t (pfbmQ's t, before it is divided): the least t
+// that is above. mulQ by a factor of 2^16 or more never goes down as t goes up, so it is t >= this.
+int32_t pfbm3Min(float q) {
+    const int32_t thr = thrQ(q);
+    int32_t lo = 0, hi = 15 << 24; // t < 14 * 2^24 + a little
+    while (lo < hi) { const int32_t m = lo + (hi - lo) / 2; if (mulQ(m, PFBM_DIVQ[3]) > thr) hi = m; else lo = m + 1; }
+    return lo;
+}
+// pn2 in 1/2^24 is within these: the corners are 0 .. 2^24 - 1 and pnQ's three roundings are off by under 2 each
+const int32_t PN_LO = -16, PN_HI = (1 << 24) + 16;
+// pfbmQ(c, x, y, s, 3) > q, tMin = pfbm3Min(q): the octaves are added in turn, and the ones left are
+// skipped as soon as they can't change the answer (whatever they are, they are within PN_LO..PN_HI).
+// The same answer as the whole sum: a skipped octave only leaves its cache as it was, and the caches
+// are keyed exactly.
+STRAND_HOT inline bool pfbm3Above(PicNoise* c, F x, F y, int32_t s, int32_t tMin) {
+    int32_t t = pnQ(c[0], x, y, s) * 8;
+    if (t + 6 * PN_HI < tMin) return false;
+    if (t + 6 * PN_LO >= tMin) return true;
+    const F f1 = F(PFBM_F[1]);
+    t += pnQ(c[1], x * f1, y * f1, s + 17) * 4;
+    if (t + 2 * PN_HI < tMin) return false;
+    if (t + 2 * PN_LO >= tMin) return true;
+    const F f2 = F(PFBM_F[2]);
+    return t + pnQ(c[2], x * f2, y * f2, s + 34) * 2 >= tMin;
+}
 
 // atan2(y, x), float, error ~1e-7 rad (y = x = 0 gives 0)
 F fatan2(F y, F x) {
@@ -129,7 +158,7 @@ F fatan2(F y, F x) {
 }
 
 // the cell neighbourhoods
-struct PicCamo { PicNoise n[3][5]; };                  // layer j: the warp's 2 octaves, then the shape's 3
+struct PicCamo { PicNoise n[3][5]; int32_t tMin[3]; };  // layer j: the warp's 2 octaves, then the shape's 3; pfbm3Min of its threshold
 struct PicDigi { int32_t X, Y, key, pad; PicNoise n[3][3]; };
 struct PicAgate { PicNoise n[7]; };
 struct PicGlass { int32_t gx, gy; float px[9], py[9]; int32_t id[9]; };
@@ -139,6 +168,10 @@ struct PicHead { uint8_t init, pad; uint16_t nMet, nStar, capMet, capStar, pad2;
 // Edge softness: the taps held (tap number, samples read of 3n, 0 free / 1 being read / 2 whole), then their keys
 const int PIC_TAPS = 7;
 struct PicSoft { int32_t k[PIC_TAPS]; uint16_t done[PIC_TAPS]; uint8_t used[PIC_TAPS], pad; };
+// A tap's keys, light i's 3 together: 4 bits each (15 dark) when the pattern has no pairs of colors and
+// 15 colors at most, two lights in 3 bytes; else 5 bits each (31 dark, 16 and up tartan's pairs) in a 16-bit word
+inline bool picNib(uint8_t pat, int L) { return pat != OPT_tartan && L <= 15; }
+inline size_t picTapBytes(bool nib, int n) { return align4(nib ? (size_t)((n + 1) / 2) * 3 : (size_t)n * 2); }
 struct PicMet { float x; uint32_t a, b; };   // a: speed's random (24 bits), dir (bit 24: 1 = backward), color (bits 25-28); b: tail's random
 struct PicStar { float age; uint32_t a, b; }; // a: life's random (24 bits), color (bits 24-27); b: peak's random's top 22 bits << 10 | light
 
@@ -148,12 +181,18 @@ inline F fromR24(uint32_t b) { return F((int32_t)(b & 0xFFFFFFu)) * 5.96046448e-
 // One sample of the pattern: fx.js PICTURES[pattern](x, y, L)
 struct PicSampler {
     uint8_t pat; int L; uint8_t* st;
-    int32_t camo(F x, F y) {
+    // in RAM (with the noise it inlines): Edge softness reads it about 9000 times a second
+    STRAND_HOT __attribute__((noinline)) int32_t camo(F x, F y) {
         PicCamo& c = *(PicCamo*)st;
+        // the warps' coordinates are the same for every layer (only the salt differs): worked out once.
+        // 9 (v * 2^-24) is v (9 * 2^-24), rounded once either way; pfbmC(.., 2) is that of these two octaves
+        const F x0 = x * (1.0f / 24.0f), y0 = y * (1.0f / 70.0f), f1 = F(PFBM_F[1]), x1 = x0 * f1, y1 = y0 * f1;
         // the layers paint over each other, so the highest one that shows decides: try them from the top
         for (int j = (L >= 4 ? 3 : L < 2 ? 1 : L - 1) - 1; j >= 0; j--) { // fx.js: layers j with j + 1 < max(L, 2)
-            const F w = 9.0f * pfbmC(c.n[j], x * (1.0f / 24.0f), y * (1.0f / 70.0f), j + 51, 2);
-            if (pfbmQ(c.n[j] + 2, (x + w) * F(CAMO_S[j][0]), (y + w * 3.0f) * F(CAMO_S[j][1]), j + 1, 3) > thrQ(CAMO_Q[j])) return j + 1;
+            PicNoise* nw = c.n[j];
+            const int32_t t = pnQ(nw[0], x0, y0, j + 51) * 8 + pnQ(nw[1], x1, y1, j + 51 + 17) * 4;
+            const F w = F(mulQ(t, PFBM_DIVQ[2]) - 0x800000) * F(9.0f * Q24_INV);
+            if (pfbm3Above(c.n[j] + 2, (x + w) * F(CAMO_S[j][0]), (y + w * 3.0f) * F(CAMO_S[j][1]), j + 1, c.tMin[j])) return j + 1;
         }
         return 0;
     }
@@ -285,6 +324,38 @@ struct PicSampler {
         }
     }
 };
+// Edge softness: samples from .. to - 1 of a tap (sample p: sweep p / n, light p % n; the sweeps at -d, 0
+// and +d lights) into its keys. In RAM, with camo: this loop is where the time goes.
+struct PicTap {
+    PicSampler* ps; uint8_t* key;
+    int n, L; bool nib, tilt, camo;
+    F kx, iz, caZ, sa4, off[3];
+    F yA, yB; // the row's own terms: y / z, or with Tilt y saZ and y ca4
+};
+STRAND_HOT __attribute__((noinline)) void picTapRead(const PicTap& r, uint32_t from, uint32_t to) {
+    const uint32_t n = (uint32_t)r.n;
+    uint32_t sw = from / n, i = from - sw * n;
+    uint16_t* const key16 = (uint16_t*)r.key;
+    for (uint32_t p = from; p < to; p++) {
+        const F xb = (F((int32_t)i) + r.off[sw] + 0.5f) * r.kx - 0.5f;
+        F x, y;
+        if (!r.tilt) { x = xb * r.iz; y = r.yA; }
+        else { x = xb * 4.0f * r.caZ + r.yA; y = r.yB - xb * r.sa4; } // ((X ca + Y sa) / 4 / z, (-X sa + Y ca) / z)
+        const int32_t q = r.camo ? r.ps->camo(x, y) : r.ps->at(x, y);
+        if (r.nib) {
+            const uint32_t c = q < 0 ? 15u : (uint32_t)(q < r.L ? q : q % r.L), b = (3u * i + sw) >> 1, sh = ((3u * i + sw) & 1u) << 2;
+            r.key[b] = (uint8_t)((r.key[b] & ~(15u << sh)) | c << sh);
+        } else {
+            uint32_t c;
+            if (q < 0) c = 31u;
+            else if (q >= PIC_PAIR) { const int32_t pp = q - PIC_PAIR; c = 16u + (uint32_t)(((pp >> 4) & 3) << 2 | (pp & 3)); }
+            else c = (uint32_t)(q < r.L ? q : q % r.L);
+            const uint32_t sh = sw * 5u;
+            key16[i] = (uint16_t)((key16[i] & ~(31u << sh)) | c << sh);
+        }
+        if (++i == n) { i = 0; sw++; }
+    }
+}
 size_t picCacheBytes(uint8_t pat) {
     switch (pat) {
     case OPT_digicamo: return sizeof(PicDigi);
@@ -304,7 +375,7 @@ void picCacheReset(uint8_t pat, uint8_t* st) {
     case OPT_leopard: { PicLeo& c = *(PicLeo*)st; c.gx = INT32_MIN; picNoiseReset(c.n, 2); break; }
     case OPT_tartan: break;
     case OPT_tiedye: { PicTie& c = *(PicTie*)st; c.gx = INT32_MIN; picNoiseReset(&c.n[0][0], 18); picNoiseReset(c.w, 4); break; }
-    default: picNoiseReset(&((PicCamo*)st)->n[0][0], 15); break;
+    default: { PicCamo& c = *(PicCamo*)st; picNoiseReset(&c.n[0][0], 15); for (int j = 0; j < 3; j++) c.tMin[j] = pfbm3Min(CAMO_Q[j]); break; }
     }
 }
 // Your own picture (pattern photo): the file it is read from and the two rows the frame blends, each in
@@ -329,7 +400,7 @@ size_t Engine::pictureBytes(const Config& cfg) const {
     const uint8_t pat = SEL(pattern);
     if (!n_) return 0;
     if (pat == OPT_photo) return align4(sizeof(PicHead)) + align4(sizeof(PicPhoto)) + (cfg.img[0] ? 2 * align4((size_t)cfg.imgW * 3) : 0);
-    if (pat != OPT_meteors) return align4(sizeof(PicHead)) + align4(picCacheBytes(pat)) + (O(soft) > 0.0f ? align4(sizeof(PicSoft)) + PIC_TAPS * align4((size_t)n_ * 2) : 0);
+    if (pat != OPT_meteors) return align4(sizeof(PicHead)) + align4(picCacheBytes(pat)) + (O(soft) > 0.0f ? align4(sizeof(PicSoft)) + PIC_TAPS * picTapBytes(picNib(pat, nC_), n_) : 0);
     // meteors and stars: far above how many can be about at once, never above 400 each
     const F sc = F((int32_t)n_) / 157.0f, size = O(size);
     const F life = (F((int32_t)n_) + 3.0f + 26.0f * size * sc) / (10.0f * size * sc); // the slowest meteor with the longest tail
@@ -526,40 +597,47 @@ void Engine::fxPicture(float tf, float dtf, Color* v) {
     if (e > 0.0f) {
         // ---- Edge softness (fx.js pictureSoftFast)
         PicSoft& S = *(PicSoft*)(st + align4(picCacheBytes(pat)));
-        uint16_t* const mem = (uint16_t*)((uint8_t*)&S + align4(sizeof(PicSoft)));
-        const size_t stride = align4((size_t)n * 2) / 2;
+        uint8_t* const mem = (uint8_t*)&S + align4(sizeof(PicSoft));
+        const bool nib = picNib(pat, L);
+        const size_t tapB = picTapBytes(nib, n);
         const uint32_t whole = 3u * (uint32_t)n;
         const F H = fmaxF(F(1.5f) * e, F(1.0f)), W = F(7.5f) * e, d = e / 2.5f * F(n) / 157.0f;
         const F lo = row - W * 0.5f, hi = row + W * 0.5f, hH = H * 0.5f;
         const int32_t k0 = ifloor(lo / H + 0.5f), k1 = ifloor(hi / H + 0.5f);
         auto weight = [&](int32_t k) -> F { const F c = F(k) * H; return (fminF(c + hH, hi) - fmaxF(c - hH, lo)) / W; };
         auto find = [&](int32_t k) -> int { for (int j = 0; j < PIC_TAPS; j++) if (S.used[j] && S.k[j] == k) return j; return -1; };
-        auto code = [&](int32_t q) -> uint32_t {
-            if (q < 0) return 31u;
-            if (q >= PIC_PAIR) { const int32_t p = q - PIC_PAIR; return 16u + (uint32_t)(((p >> 4) & 3) << 2 | (p & 3)); }
-            return (uint32_t)(q % L);
+        PicTap rd;
+        rd.ps = &ps; rd.key = mem; rd.n = n; rd.L = L; rd.nib = nib; rd.tilt = tilt; rd.camo = pat == OPT_camo;
+        rd.kx = kx; rd.iz = iz; rd.caZ = caZ; rd.sa4 = sa4; rd.off[0] = -d; rd.off[1] = 0.0f; rd.off[2] = d; rd.yA = rd.yB = 0.0f;
+        // the middle key of light i, and setting it
+        auto mid = [&](const uint8_t* key, int i) -> uint32_t {
+            if (!nib) return ((uint32_t)((const uint16_t*)key)[i] >> 5) & 31u;
+            const uint32_t x = 3u * (uint32_t)i + 1u;
+            return (uint32_t)(key[x >> 1] >> ((x & 1u) << 2)) & 15u;
+        };
+        auto setMid = [&](uint8_t* key, int i, uint32_t c) {
+            if (!nib) { uint16_t& w = ((uint16_t*)key)[i]; w = (uint16_t)((w & ~(31u << 5)) | c << 5); return; }
+            const uint32_t x = 3u * (uint32_t)i + 1u, sh = (x & 1u) << 2;
+            key[x >> 1] = (uint8_t)((key[x >> 1] & ~(15u << sh)) | c << sh);
         };
         // reads samples done..upto of tap slot j (3 sweeps: keys at i - d, i, i + d); Smallest patch on the middle keys once whole
         auto readTap = [&](int j, uint32_t upto) {
-            uint16_t* key = mem + (size_t)j * stride;
+            uint8_t* key = mem + (size_t)j * tapB;
             const F y = F(S.k[j]) * H;
-            for (uint32_t p = S.done[j]; p < upto; p++) {
-                const uint32_t off = p / (uint32_t)n, i = p - off * (uint32_t)n, sh = off * 5u;
-                const F xb = (F((int32_t)i) + (off == 0 ? -d : off == 1 ? F(0.0f) : d) + 0.5f) * kx - 0.5f;
-                const int32_t q = !tilt ? ps.at(xb * iz, y * iz) : ps.at(xb * 4.0f * caZ + y * saZ, y * ca4 - xb * sa4);
-                key[i] = (uint16_t)((key[i] & ~(31u << sh)) | code(q) << sh);
-            }
+            rd.key = key;
+            if (!tilt) rd.yA = y * iz; else { rd.yA = y * saZ; rd.yB = y * ca4; }
+            picTapRead(rd, S.done[j], upto);
             S.done[j] = (uint16_t)upto;
             if (upto < whole) return;
             S.used[j] = 2;
             const F minRun = O(minRun);
-            auto mid = [&](int i) -> uint32_t { return (key[i] >> 5) & 31u; };
             if (minRun > 1.0f) for (int i = 0; i < n;) {
                 int jj = i;
-                while (jj + 1 < n && mid(jj + 1) == mid(i)) jj++;
-                if (i > 0 && jj < n - 1 && F(jj - i + 1) < minRun && mid(i - 1) == mid(jj + 1)) {
-                    const uint32_t c = mid(i - 1);
-                    for (int q = i; q <= jj; q++) key[q] = (uint16_t)((key[q] & ~(31u << 5)) | c << 5);
+                const uint32_t mi = mid(key, i);
+                while (jj + 1 < n && mid(key, jj + 1) == mi) jj++;
+                if (i > 0 && jj < n - 1 && F(jj - i + 1) < minRun && mid(key, i - 1) == mid(key, jj + 1)) {
+                    const uint32_t c = mid(key, i - 1);
+                    for (int q = i; q <= jj; q++) setMid(key, q, c);
                 }
                 i = jj + 1;
             }
@@ -590,36 +668,62 @@ void Engine::fxPicture(float tf, float dtf, Color* v) {
         for (int c = 0; c < L; c++) cmax = fmaxF(cmax, fmaxF(F(C_[c].r), fmaxF(F(C_[c].g), F(C_[c].b))));
         const F sc = F(16384.0f) / cmax;
         uint32_t tab[32][3];
-        memset(tab, 0, sizeof(tab));
+        memset(tab, 0, sizeof(tab)); // dark: 15 or 31
         auto put = [&](uint32_t cd, const V3& c) { tab[cd][0] = (uint32_t)ifloor(c.r * sc + 0.5f); tab[cd][1] = (uint32_t)ifloor(c.g * sc + 0.5f); tab[cd][2] = (uint32_t)ifloor(c.b * sc + 0.5f); };
         for (int c = 0; c < L; c++) put((uint32_t)c, ld(C_[c]));
         if (pat == OPT_tartan) for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) put(16u + (uint32_t)(a << 2 | b), mix3(ld(C_[a % L]), ld(C_[b % L]), F(0.5f)));
         const F back = 1.0f / (F(3.0f) * sc * 16384.0f);
-        for (int i = 0; i < n; i++) {
+        if (nib) for (int i = 0; i < n; i += 2) { // two lights at a time: their 6 keys are 3 bytes
+            uint32_t r0 = 0, g0 = 0, b0 = 0, r1 = 0, g1 = 0, b1 = 0;
+            const size_t o = (size_t)(i >> 1) * 3;
+            for (int q = 0; q < nT; q++) {
+                const uint8_t* kp = mem + (size_t)slot[q] * tapB + o;
+                const uint32_t kw = (uint32_t)kp[0] | (uint32_t)kp[1] << 8 | (uint32_t)kp[2] << 16, w = wq[q];
+                const uint32_t* c0 = tab[kw & 15u]; const uint32_t* c1 = tab[(kw >> 4) & 15u]; const uint32_t* c2 = tab[(kw >> 8) & 15u];
+                r0 += (c0[0] + c1[0] + c2[0]) * w; g0 += (c0[1] + c1[1] + c2[1]) * w; b0 += (c0[2] + c1[2] + c2[2]) * w;
+                c0 = tab[(kw >> 12) & 15u]; c1 = tab[(kw >> 16) & 15u]; c2 = tab[kw >> 20];
+                r1 += (c0[0] + c1[0] + c2[0]) * w; g1 += (c0[1] + c1[1] + c2[1]) * w; b1 += (c0[2] + c1[2] + c2[2]) * w;
+            }
+            v[i].r = raw(F((int32_t)r0) * back); v[i].g = raw(F((int32_t)g0) * back); v[i].b = raw(F((int32_t)b0) * back);
+            if (i + 1 < n) { v[i + 1].r = raw(F((int32_t)r1) * back); v[i + 1].g = raw(F((int32_t)g1) * back); v[i + 1].b = raw(F((int32_t)b1) * back); }
+        }
+        else for (int i = 0; i < n; i++) {
             uint32_t r = 0, g = 0, b = 0;
             for (int q = 0; q < nT; q++) {
-                const uint32_t kw = mem[(size_t)slot[q] * stride + i], w = wq[q];
+                const uint32_t kw = ((const uint16_t*)(mem + (size_t)slot[q] * tapB))[i], w = wq[q];
                 const uint32_t* c0 = tab[kw & 31u]; const uint32_t* c1 = tab[(kw >> 5) & 31u]; const uint32_t* c2 = tab[(kw >> 10) & 31u];
                 r += (c0[0] + c1[0] + c2[0]) * w; g += (c0[1] + c1[1] + c2[1]) * w; b += (c0[2] + c1[2] + c2[2]) * w;
             }
             v[i].r = raw(F((int32_t)r) * back); v[i].g = raw(F((int32_t)g) * back); v[i].b = raw(F((int32_t)b) * back);
         }
-        // read ahead into the free slots (the next tap, then the one after): a quarter more a frame than the
-        // window uses up on average (3n samples every H rows), so the taps are whole before they are needed
-        // and no frame reads a whole tap at once. Each slice is a stretch of one sweep, in order.
-        // (dt counted as no more than a 30th of a second: a slow frame must not make the next one slower)
-        const F step = fminF(F(dtf), F(1.0f / 30.0f)) * 20.0f; // rows a frame
+        // Read ahead into the free slots, the taps after the window in order, each slice a stretch of one
+        // sweep. As much a frame as keeps every one of them whole by the frame the window reaches it, were
+        // the frames ahead as long as this one, spread evenly over the frames until then (the earliest
+        // deadline decides): about 3n samples every H rows, the same each frame, so no frame is slower than
+        // the rest. (A tap whose share starts within a quarter of a frame after a frame is due by that one.)
+        const F step = F(dtf) * 20.0f; // rows this frame
         if (step > 0.0f) {
-            const F want = F((int32_t)whole) * step / H * 1.25f + 1.0f;
-            uint32_t budget = want < F((int32_t)whole) ? (uint32_t)ifloor(want) : whole;
-            for (int32_t k = last + 1; budget > 0 && k <= last + PIC_TAPS; k++) {
+            uint32_t need = 0, ahead = 0;
+            int spare = 0;
+            for (int j = 0; j < PIC_TAPS; j++) if (!S.used[j]) spare++;
+            for (int32_t k = last + 1; k <= last + PIC_TAPS; k++) {
+                const int j = find(k);
+                if (j >= 0) ahead += whole - S.done[j];
+                else if (spare > 0) { spare--; ahead += whole; }
+                else break; // no slot for it yet
+                const F f = (F(k) * H - hH - hi) / step - 0.25f; // frames after this one before it carries weight
+                const uint32_t frames = f < 0.0f ? 1u : f > 4096.0f ? 4097u : (uint32_t)ifloor(f) + 1u;
+                const uint32_t m = (ahead + frames - 1u) / frames;
+                if (m > need) need = m;
+            }
+            for (int32_t k = last + 1; need > 0 && k <= last + PIC_TAPS; k++) {
                 int j = find(k);
                 if (j < 0) j = take(k);
                 if (j < 0) break; // no slot free
                 if (S.used[j] == 2) continue;
-                const uint32_t left = whole - S.done[j], per = left < budget ? left : budget;
+                const uint32_t left = whole - S.done[j], per = left < need ? left : need;
                 readTap(j, S.done[j] + per);
-                budget -= per;
+                need -= per;
             }
         }
         return;
