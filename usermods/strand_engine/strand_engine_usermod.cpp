@@ -49,6 +49,9 @@
 #include "engine/strand_engine.h"
 
 #define STRAND_ENGINE_VERSION 6     // reported as strand.v in /json/info; the app reads it to know what a controller can play
+#ifndef STRAND_FW_BUILD
+#define STRAND_FW_BUILD 0           // set by build.sh from the release name (2026.12.18.2 -> 2026121802); reported as strand.b,
+#endif                              // so the app can offer an update when only the firmware changed, not the engine
 
 // Heap that stays free for the rest of the firmware when layers are added. The web server takes no new
 // connection while less than WLED_REQUEST_MIN_HEAP is free (it answers 503, or nothing at all), and
@@ -656,6 +659,7 @@ public:
     // and blend, wicks' density and flame size, wipe's pace and clear, fire's colors, fireflies' hold, fade tail
     // and fixed colors, eyes' fade-out and blink length, snow's wind, drip's splash size and rain's drop size
     s[F("v")] = STRAND_ENGINE_VERSION;
+    s[F("b")] = (uint32_t)STRAND_FW_BUILD;
     s[F("fx")] = strandFx;
     s[F("us")] = renderUs;
     s[F("heap")] = stack.stateBytes();            // what the layers and their frame hold on the heap

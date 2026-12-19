@@ -9,13 +9,18 @@
 set -e
 cd "$(dirname "$0")"
 TAG=v16.0.1
+# The release of this repository the images go in. Its number (2026.12.18.2 -> 2026121802) is built into
+# each image, which reports it as strand.b, and goes in the app's list, so the app offers an update
+# when the firmware changed without a new engine version.
+RELEASE=2026.12.18.2
+BUILD=$(echo "$RELEASE" | awk -F. '{ printf "%d%02d%02d%02d", $1, $2, $3, $4 }')
 [ -d wled ] || git clone -q --depth 1 --branch "$TAG" https://github.com/wled/WLED.git wled
 ln -sfn ../../usermods/strand_engine wled/usermods/strand_engine
 cp platformio_override.ini wled/platformio_override.ini
 docker build -q -t strand-fw docker >/dev/null
 # -i: the commands come in on stdin
 in_docker() {
-  docker run --rm -i -v "$PWD":/work -v strand-pio:/pio -v strand-npm:/work/wled/node_modules strand-fw "$@"
+  docker run --rm -i -e PLATFORMIO_BUILD_FLAGS="-D STRAND_FW_BUILD=$BUILD" -v "$PWD":/work -v strand-pio:/pio -v strand-npm:/work/wled/node_modules strand-fw "$@"
 }
 
 ALL=$(in_docker python3 ../manifest.py envs </dev/null)
@@ -37,19 +42,19 @@ python3 ../manifest.py manifest || exit 1
 EOF
 
 # The app carries the two commonest boards and fetches the rest from the release of this repository
-# named below, checking each file against the sizes and sums in its copy of the list.
-RELEASE=2026.12.18
+# named at the top, checking each file against the sizes and sums in its copy of the list.
 BUNDLED="strand-esp8266.bin strand-esp32.bin"
 APP=../android/app/src/main/assets/firmware
 if [ -d ../android ]; then
   mkdir -p "$APP"
   rm -f "${APP:?}"/*.bin
   for f in $BUNDLED; do cp "out/$f" "$APP/"; done
-  python3 - "$RELEASE" > "$APP/manifest.json" <<'PY'
+  python3 - "$RELEASE" "$BUILD" > "$APP/manifest.json" <<'PY'
 import json, sys
 images = json.load(open("out/manifest.json"))
 print(json.dumps({
     "version": sys.argv[1],
+    "build": int(sys.argv[2]),
     "base": "https://github.com/komcdo/strand-firmware/releases/download/%s/" % sys.argv[1],
     "images": images,
 }, indent=1))
